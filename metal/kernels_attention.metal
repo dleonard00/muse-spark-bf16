@@ -1,0 +1,1378 @@
+#include "common.metal"
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+using namespace mpp::tensor_ops;
+
+// ============================================================================
+// kernels_attention.metal — QK-Norm, RoPE, FlashDecode & NAX FlashPrefill
+// ============================================================================
+
+struct QkNormRopeParams {
+    uint32_t B;
+    uint32_t HQ;          // 64 per rank
+    uint32_t HK;          // 8 per rank
+    uint32_t D;           // 64
+    uint32_t pos_offset;  // current KV offset before storing these B tokens
+    uint32_t kv_capacity; // ring capacity for SWA or max_ctx for full
+    uint32_t use_rope;    // 1 = SWA RoPE, 0 = NoPE
+    uint32_t is_sliding;  // 1 = modulo ring slot, 0 = linear slot
+    uint32_t kv_mode;     // 0 = BF16, 1 = FP8, 2 = Q4
+    float eps;            // 1e-5
+    float query_scale;    // 5.4730064863875
+    float log2_base;      // log2(500000.0)
+};
+
+struct FlashDecodeParams {
+    uint32_t B;
+    uint32_t HQ;              // 64 per rank
+    uint32_t HK;              // 8 per rank
+    uint32_t D;               // 64
+    uint32_t pos_offset;      // KV offset of token b=0 (q_pos = pos_offset + b)
+    uint32_t window_size;     // 2048 for SWA
+    uint32_t kv_capacity;     // physical KV stride per head
+    uint32_t is_sliding;      // 1 = SWA window + ring modulo
+    uint32_t kv_mode;         // 0 = BF16, 1 = FP8, 2 = Q4
+    uint32_t num_splits;      // Split-K factor (>= 1)
+    uint32_t gate_row_stride; // 2*(HQ+HK)*D when reading gate in-place from qkvg
+    uint32_t gate_col_offset; // (HQ+2*HK)*D when in-place from qkvg
+    float attn_scale;         // 1 / sqrt(64) = 0.125
+    float rms_eps;            // 1e-5
+};
+
+struct FlashPrefillParams {
+    uint32_t B;               // query tokens in this chunk
+    uint32_t HQ;              // 64 per rank
+    uint32_t HK;              // 8 per rank
+    uint32_t D;               // 64
+    uint32_t pos_offset;      // cached prefix length before this chunk
+    uint32_t window_size;     // 2048 for SWA
+    uint32_t kv_capacity;     // physical KV stride per head
+    uint32_t is_sliding;      // 1 = SWA window + ring modulo
+    uint32_t kv_mode;         // 0 = BF16, 1 = FP8, 2 = Q4
+    uint32_t gate_row_stride; // 2*(HQ+HK)*D when in-place in qkvg
+    uint32_t gate_col_offset; // (HQ+2*HK)*D when in-place in qkvg
+    float attn_scale;         // 1 / sqrt(64) = 0.125
+    float rms_eps;            // 1e-5
+    uint32_t _pad;
+};
+
+struct QkNormRopePagedParams {
+    uint32_t B;
+    uint32_t HQ;
+    uint32_t HK;
+    uint32_t D;
+    uint32_t pos_offset;
+    uint32_t kv_capacity;
+    uint32_t use_rope;
+    uint32_t is_sliding;
+    uint32_t kv_mode;
+    uint32_t max_pages_per_seq;
+    uint32_t single_slot_id;
+    uint32_t batched_pos;
+    float eps;
+    float query_scale;
+    float log2_base;
+    uint32_t _pad;
+};
+
+struct FlashDecodePagedParams {
+    uint32_t B;
+    uint32_t HQ;
+    uint32_t HK;
+    uint32_t D;
+    uint32_t pos_offset;
+    uint32_t window_size;
+    uint32_t kv_capacity;
+    uint32_t is_sliding;
+    uint32_t kv_mode;
+    uint32_t num_splits;
+    uint32_t gate_row_stride;
+    uint32_t gate_col_offset;
+    uint32_t max_pages_per_seq;
+    uint32_t single_slot_id;
+    uint32_t batched_pos;
+    uint32_t _pad;
+    float attn_scale;
+    float rms_eps;
+};
+
+struct FlashPrefillPagedParams {
+    uint32_t B;
+    uint32_t HQ;
+    uint32_t HK;
+    uint32_t D;
+    uint32_t pos_offset;
+    uint32_t window_size;
+    uint32_t kv_capacity;
+    uint32_t is_sliding;
+    uint32_t kv_mode;
+    uint32_t gate_row_stride;
+    uint32_t gate_col_offset;
+    uint32_t max_pages_per_seq;
+    uint32_t slot_id;
+    uint32_t _pad;
+    float attn_scale;
+    float rms_eps;
+};
+
+// ----------------------------------------------------------------------------
+// 1. qk_norm_rope_kv_store:
+// Splits fused qkvg [B, 2*(HQ+HK)*D], applies head-wise RMSNorm + Q scale +
+// neighbor-interleaved RoPE (2i, 2i+1), writes Q [B, HQ, D] BF16, and stores
+// K & V into head-major KV cache [HK, kv_capacity, D].
+// Dispatch: grid = (ceil(B * (HQ + 2*HK) / 8), 1, 1), tg = (256, 1, 1) [8 SGs]
+// ----------------------------------------------------------------------------
+kernel void qk_norm_rope_kv_store(
+    device const bfloat* qkvg    [[buffer(0)]],
+    device bfloat* q_out         [[buffer(1)]],
+    device uchar* k_cache        [[buffer(2)]],
+    device uchar* v_cache        [[buffer(3)]],
+    device half2* k_scales       [[buffer(4)]],
+    device half2* v_scales       [[buffer(5)]],
+    constant QkNormRopeParams& p [[buffer(6)]],
+    uint tgid                    [[threadgroup_position_in_grid]],
+    uint sg                      [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]]
+) {
+    uint heads_per_tok = p.HQ + 2u * p.HK;
+    uint row = tgid * 8u + sg;
+    if (row >= p.B * heads_per_tok) return;
+
+    uint n = row / heads_per_tok;
+    uint h = row - n * heads_per_tok;
+    uint row_stride = 2u * (p.HQ + p.HK) * p.D;
+    device const bfloat* x = qkvg + (uint64_t)n * (uint64_t)row_stride + (uint64_t)h * (uint64_t)p.D;
+
+    uint pos = p.pos_offset + n;
+    uint slot = (p.is_sliding != 0u) ? (pos % p.kv_capacity) : pos;
+
+    if (h >= p.HQ + p.HK) {
+        uint vh = h - (p.HQ + p.HK);
+        uint64_t head_slot = (uint64_t)vh * (uint64_t)p.kv_capacity + (uint64_t)slot;
+        float v0 = (lane < p.D) ? (float)x[lane] : 0.0f;
+        float v1 = (lane + 32u < p.D) ? (float)x[lane + 32u] : 0.0f;
+        store_kv_head_d64(v_cache, v_scales, head_slot, p.kv_mode, lane, v0, v1);
+        return;
+    }
+
+    float v0 = (lane < p.D) ? (float)x[lane] : 0.0f;
+    float v1 = (lane + 32u < p.D) ? (float)x[lane + 32u] : 0.0f;
+    float sum_sq = v0 * v0 + v1 * v1;
+    float rstd = metal::precise::rsqrt(simd_sum(sum_sq) / (float)p.D + p.eps);
+
+    bfloat y0 = (bfloat)(v0 * rstd);
+    bfloat y1 = (bfloat)(v1 * rstd);
+    if (h < p.HQ) {
+        y0 = (bfloat)((float)y0 * p.query_scale);
+        y1 = (bfloat)((float)y1 * p.query_scale);
+    }
+
+    if (p.use_rope != 0u) {
+        float fpos = (float)pos;
+        float half_d = (float)(p.D >> 1);
+
+        {
+            float self = (float)y0;
+            float other = simd_shuffle_xor(self, 1);
+            float inv_freq = metal::precise::exp2(-((float)(lane >> 1) / half_d) * p.log2_base);
+            float theta = fpos * inv_freq;
+            float c = metal::precise::cos(theta);
+            float s = metal::precise::sin(theta);
+            y0 = (bfloat)(((lane & 1u) == 0u) ? (self * c - other * s) : (other * s + self * c));
+        }
+        {
+            uint d1 = lane + 32u;
+            float self = (float)y1;
+            float other = simd_shuffle_xor(self, 1);
+            float inv_freq = metal::precise::exp2(-((float)(d1 >> 1) / half_d) * p.log2_base);
+            float theta = fpos * inv_freq;
+            float c = metal::precise::cos(theta);
+            float s = metal::precise::sin(theta);
+            y1 = (bfloat)(((d1 & 1u) == 0u) ? (self * c - other * s) : (other * s + self * c));
+        }
+    }
+
+    if (h < p.HQ) {
+        uint64_t q_off = ((uint64_t)n * (uint64_t)p.HQ + (uint64_t)h) * (uint64_t)p.D;
+        if (lane < p.D) q_out[q_off + lane] = y0;
+        if (lane + 32u < p.D) q_out[q_off + lane + 32u] = y1;
+    } else {
+        uint kh = h - p.HQ;
+        uint64_t head_slot = (uint64_t)kh * (uint64_t)p.kv_capacity + (uint64_t)slot;
+        store_kv_head_d64(k_cache, k_scales, head_slot, p.kv_mode, lane, (float)y0, (float)y1);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2a. flash_decode_gqa_gate (single-pass decode + fused o_norm + sigmoid(gate))
+// Dispatch: grid = (HK, B, 1), tg = (256, 1, 1) [8 SIMD groups]
+// ----------------------------------------------------------------------------
+kernel void flash_decode_gqa_gate(
+    device const bfloat* Q        [[buffer(0)]],
+    device const uchar* k_cache   [[buffer(1)]],
+    device const uchar* v_cache   [[buffer(2)]],
+    device const half2* k_scales  [[buffer(3)]],
+    device const half2* v_scales  [[buffer(4)]],
+    device const bfloat* gate_buf [[buffer(5)]],
+    device bfloat* out            [[buffer(6)]],
+    constant FlashDecodeParams& p [[buffer(7)]],
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint sg                       [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]]
+) {
+    uint kh = tgid.x;
+    uint b  = tgid.y;
+    if (kh >= p.HK || b >= p.B) return;
+
+    uint gqa = p.HQ / p.HK;
+    uint q_pos = p.pos_offset + b;
+    uint p_start = (p.is_sliding != 0u && q_pos + 1u > p.window_size) ? (q_pos + 1u - p.window_size) : 0u;
+    uint p_end = q_pos + 1u;
+
+    threadgroup float sm_k[8][64];
+    threadgroup float sm_v[8][64];
+
+    for (uint g_base = 0u; g_base < gqa; g_base += 8u) {
+        uint g = g_base + sg;
+        bool active_q = (g < gqa);
+        uint qh = kh * gqa + g;
+
+        float q0 = 0.0f, q1 = 0.0f;
+        if (active_q) {
+            uint64_t q_off = ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)qh) * 64ull;
+            q0 = (float)Q[q_off + lane] * p.attn_scale;
+            q1 = (float)Q[q_off + lane + 32u] * p.attn_scale;
+        }
+
+        float m_i = -INFINITY;
+        float l_i = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f;
+
+        for (uint kp = p_start; kp < p_end; kp += 8u) {
+            uint tile_cnt = min(8u, p_end - kp);
+            if (sg < tile_cnt) {
+                uint pos_t = kp + sg;
+                uint slot = (p.is_sliding != 0u) ? (pos_t % p.kv_capacity) : pos_t;
+                uint64_t hs = (uint64_t)kh * (uint64_t)p.kv_capacity + (uint64_t)slot;
+                float k0, k1, v0, v1;
+                load_kv_head_d64(k_cache, k_scales, hs, p.kv_mode, lane, k0, k1);
+                load_kv_head_d64(v_cache, v_scales, hs, p.kv_mode, lane, v0, v1);
+                sm_k[sg][lane]       = k0;
+                sm_k[sg][lane + 32u] = k1;
+                sm_v[sg][lane]       = v0;
+                sm_v[sg][lane + 32u] = v1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (active_q) {
+                for (uint t = 0u; t < tile_cnt; ++t) {
+                    float dot = simd_sum(q0 * sm_k[t][lane] + q1 * sm_k[t][lane + 32u]);
+                    float m_new = max(m_i, dot);
+                    float alpha = (m_i > -INFINITY) ? metal::precise::exp(m_i - m_new) : 0.0f;
+                    float pw = metal::precise::exp(dot - m_new);
+                    l_i = l_i * alpha + pw;
+                    o0 = o0 * alpha + pw * sm_v[t][lane];
+                    o1 = o1 * alpha + pw * sm_v[t][lane + 32u];
+                    m_i = m_new;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (active_q) {
+            float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            o0 *= inv_l;
+            o1 *= inv_l;
+
+            float rstd = metal::precise::rsqrt(simd_sum(o0 * o0 + o1 * o1) * (1.0f / 64.0f) + p.rms_eps);
+            uint64_t g_off = (uint64_t)b * (uint64_t)p.gate_row_stride + (uint64_t)p.gate_col_offset + (uint64_t)qh * 64ull;
+            float sig0 = sigmoid_f32((float)gate_buf[g_off + lane]);
+            float sig1 = sigmoid_f32((float)gate_buf[g_off + lane + 32u]);
+
+            uint64_t out_off = ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)qh) * 64ull;
+            out[out_off + lane]       = (bfloat)(o0 * rstd * sig0);
+            out[out_off + lane + 32u] = (bfloat)(o1 * rstd * sig1);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2b. flash_decode_splitk (Stage 1 of Split-K FlashDecoding)
+// Dispatch: grid = (num_splits, HK, B), tg = (256, 1, 1)
+// ----------------------------------------------------------------------------
+kernel void flash_decode_splitk(
+    device const bfloat* Q        [[buffer(0)]],
+    device const uchar* k_cache   [[buffer(1)]],
+    device const uchar* v_cache   [[buffer(2)]],
+    device const half2* k_scales  [[buffer(3)]],
+    device const half2* v_scales  [[buffer(4)]],
+    device float* partial_o       [[buffer(5)]],
+    device float2* partial_ml     [[buffer(6)]],
+    constant FlashDecodeParams& p [[buffer(7)]],
+    uint3 tgid                    [[threadgroup_position_in_grid]],
+    uint sg                       [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]]
+) {
+    uint sp = tgid.x;
+    uint kh = tgid.y;
+    uint b  = tgid.z;
+    if (sp >= p.num_splits || kh >= p.HK || b >= p.B) return;
+
+    uint gqa = p.HQ / p.HK;
+    uint q_pos = p.pos_offset + b;
+    uint p_start = (p.is_sliding != 0u && q_pos + 1u > p.window_size) ? (q_pos + 1u - p.window_size) : 0u;
+    uint p_end = q_pos + 1u;
+    uint total_len = p_end - p_start;
+
+    uint chunk = (total_len + p.num_splits - 1u) / p.num_splits;
+    uint sp_start = p_start + min(sp * chunk, total_len);
+    uint sp_end   = p_start + min((sp + 1u) * chunk, total_len);
+
+    threadgroup float sm_k[8][64];
+    threadgroup float sm_v[8][64];
+
+    for (uint g_base = 0u; g_base < gqa; g_base += 8u) {
+        uint g = g_base + sg;
+        bool active_q = (g < gqa);
+        uint qh = kh * gqa + g;
+
+        float q0 = 0.0f, q1 = 0.0f;
+        if (active_q) {
+            uint64_t q_off = ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)qh) * 64ull;
+            q0 = (float)Q[q_off + lane] * p.attn_scale;
+            q1 = (float)Q[q_off + lane + 32u] * p.attn_scale;
+        }
+
+        float m_i = -INFINITY;
+        float l_i = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f;
+
+        for (uint kp = sp_start; kp < sp_end; kp += 8u) {
+            uint tile_cnt = min(8u, sp_end - kp);
+            if (sg < tile_cnt) {
+                uint pos_t = kp + sg;
+                uint slot = (p.is_sliding != 0u) ? (pos_t % p.kv_capacity) : pos_t;
+                uint64_t hs = (uint64_t)kh * (uint64_t)p.kv_capacity + (uint64_t)slot;
+                float k0, k1, v0, v1;
+                load_kv_head_d64(k_cache, k_scales, hs, p.kv_mode, lane, k0, k1);
+                load_kv_head_d64(v_cache, v_scales, hs, p.kv_mode, lane, v0, v1);
+                sm_k[sg][lane]       = k0;
+                sm_k[sg][lane + 32u] = k1;
+                sm_v[sg][lane]       = v0;
+                sm_v[sg][lane + 32u] = v1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (active_q) {
+                for (uint t = 0u; t < tile_cnt; ++t) {
+                    float dot = simd_sum(q0 * sm_k[t][lane] + q1 * sm_k[t][lane + 32u]);
+                    float m_new = max(m_i, dot);
+                    float alpha = (m_i > -INFINITY) ? metal::precise::exp(m_i - m_new) : 0.0f;
+                    float pw = metal::precise::exp(dot - m_new);
+                    l_i = l_i * alpha + pw;
+                    o0 = o0 * alpha + pw * sm_v[t][lane];
+                    o1 = o1 * alpha + pw * sm_v[t][lane + 32u];
+                    m_i = m_new;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (active_q) {
+            uint64_t idx = ((uint64_t)b * (uint64_t)p.num_splits + (uint64_t)sp) * (uint64_t)p.HQ + (uint64_t)qh;
+            float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            partial_o[idx * 64ull + lane]       = o0 * inv_l;
+            partial_o[idx * 64ull + lane + 32u] = o1 * inv_l;
+            if (lane == 0u) {
+                partial_ml[idx] = float2(m_i, l_i);
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2c. flash_decode_reduce_gate (Stage 2 of Split-K + fused o_norm + sigmoid(gate))
+// Dispatch: grid = (ceil(B * HQ / 8), 1, 1), tg = (256, 1, 1) [1 SG per (b, qh)]
+// ----------------------------------------------------------------------------
+kernel void flash_decode_reduce_gate(
+    device const float* partial_o  [[buffer(0)]],
+    device const float2* partial_ml [[buffer(1)]],
+    device const bfloat* gate_buf  [[buffer(2)]],
+    device bfloat* out             [[buffer(3)]],
+    constant FlashDecodeParams& p  [[buffer(4)]],
+    uint tgid                      [[threadgroup_position_in_grid]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid * 8u + sg;
+    if (row >= p.B * p.HQ) return;
+
+    uint b  = row / p.HQ;
+    uint qh = row - b * p.HQ;
+
+    float m_max = -INFINITY;
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        uint64_t idx = ((uint64_t)b * (uint64_t)p.num_splits + (uint64_t)sp) * (uint64_t)p.HQ + (uint64_t)qh;
+        float2 ml = partial_ml[idx];
+        if (ml.y > 0.0f) {
+            m_max = max(m_max, ml.x);
+        }
+    }
+
+    float l_sum = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f;
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        uint64_t idx = ((uint64_t)b * (uint64_t)p.num_splits + (uint64_t)sp) * (uint64_t)p.HQ + (uint64_t)qh;
+        float2 ml = partial_ml[idx];
+        if (ml.y > 0.0f) {
+            float w = ml.y * metal::precise::exp(ml.x - m_max);
+            l_sum += w;
+            o0 = fma(w, partial_o[idx * 64ull + lane], o0);
+            o1 = fma(w, partial_o[idx * 64ull + lane + 32u], o1);
+        }
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    o0 *= inv_l;
+    o1 *= inv_l;
+
+    float rstd = metal::precise::rsqrt(simd_sum(o0 * o0 + o1 * o1) * (1.0f / 64.0f) + p.rms_eps);
+    uint64_t g_off = (uint64_t)b * (uint64_t)p.gate_row_stride + (uint64_t)p.gate_col_offset + (uint64_t)qh * 64ull;
+    float sig0 = sigmoid_f32((float)gate_buf[g_off + lane]);
+    float sig1 = sigmoid_f32((float)gate_buf[g_off + lane + 32u]);
+
+    uint64_t out_off = ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)qh) * 64ull;
+    out[out_off + lane]       = (bfloat)(o0 * rstd * sig0);
+    out[out_off + lane + 32u] = (bfloat)(o1 * rstd * sig1);
+}
+
+// ----------------------------------------------------------------------------
+// 3. flash_prefill_gqa_gate (Metal 4.1 NAX Tensor-Core FlashAttention-2)
+// BQ=32, BK=32, D=64, causal + SWA-2048 ring + fused o_norm + sigmoid(gate).
+// Dispatch: grid = (ceil(B/32), HQ, 1), tg = (128, 1, 1) [4 SIMD groups]
+// ----------------------------------------------------------------------------
+kernel void flash_prefill_gqa_gate(
+    device const bfloat* Q         [[buffer(0)]],
+    device const uchar* k_cache    [[buffer(1)]],
+    device const uchar* v_cache    [[buffer(2)]],
+    device const half2* k_scales   [[buffer(3)]],
+    device const half2* v_scales   [[buffer(4)]],
+    device const bfloat* gate_buf  [[buffer(5)]],
+    device bfloat* out             [[buffer(6)]],
+    constant FlashPrefillParams& p [[buffer(7)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint q_base = tgid.x * 32u;
+    uint qh = tgid.y;
+    if (q_base >= p.B || qh >= p.HQ) return;
+
+    uint gqa = p.HQ / p.HK;
+    uint kh = qh / gqa;
+    uint q_cnt = min(32u, p.B - q_base);
+
+    uint q_base64 = q_base & ~63u;
+    uint p_min = (p.is_sliding != 0u && (p.pos_offset + q_base64 + 1u) > p.window_size)
+                     ? (p.pos_offset + q_base64 + 1u - p.window_size)
+                     : 0u;
+    uint p_max = p.pos_offset + q_base + q_cnt;
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        32, 32, 64,
+        false, true, false,
+        matmul2d_descriptor::mode::multiply
+    );
+    constexpr auto desc_pv = matmul2d_descriptor(
+        32, 64, 32,
+        false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+    threadgroup bfloat smQ[32][64];
+    threadgroup bfloat smKV[32][64];
+    threadgroup float  smS[32][32];
+    threadgroup bfloat smP[32][32];
+    threadgroup float  smO[32][64];
+    threadgroup float  sm_m[32];
+    threadgroup float  sm_l[32];
+
+    auto tQ  = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smQ[0][0],  extents<int32_t, 64, 32>());
+    auto tK  = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smKV[0][0], extents<int32_t, 64, 32>());
+    auto tV  = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smKV[0][0], extents<int32_t, 64, 32>());
+    auto tS  = tensor<threadgroup float,  extents<int32_t, 32, 32>, tensor_inline>(&smS[0][0],  extents<int32_t, 32, 32>());
+    auto tP  = tensor<threadgroup bfloat, extents<int32_t, 32, 32>, tensor_inline>(&smP[0][0],  extents<int32_t, 32, 32>());
+    auto tO  = tensor<threadgroup float,  extents<int32_t, 64, 32>, tensor_inline>(&smO[0][0],  extents<int32_t, 64, 32>());
+
+    uint qr = tid >> 2;
+    uint qc = (tid & 3u) << 4;
+    if (qr < q_cnt) {
+        uint64_t q_off = ((uint64_t)(q_base + qr) * (uint64_t)p.HQ + (uint64_t)qh) * 64ull + qc;
+        *(threadgroup ulong2*)&smQ[qr][qc]      = *(device const ulong2*)(Q + q_off);
+        *(threadgroup ulong2*)&smQ[qr][qc + 8u] = *(device const ulong2*)(Q + q_off + 8u);
+    } else {
+        *(threadgroup ulong2*)&smQ[qr][qc]      = ulong2(0ull);
+        *(threadgroup ulong2*)&smQ[qr][qc + 8u] = ulong2(0ull);
+    }
+    for (uint j = 0u; j < 16u; ++j) smO[qr][qc + j] = 0.0f;
+    if (tid < 32u) {
+        sm_m[tid] = -1e38f;
+        sm_l[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    float qscale = p.attn_scale * LOG2E;
+
+    for (uint kp = p_min; kp < p_max; kp += 32u) {
+        uint tile_cnt = min(32u, p_max - kp);
+
+        for (uint pass = 0u; pass < 8u; ++pass) {
+            uint t = pass * 4u + sg;
+            if (t < tile_cnt) {
+                uint k_pos = kp + t;
+                uint slot = (p.is_sliding != 0u) ? (k_pos % p.kv_capacity) : k_pos;
+                uint64_t hs = (uint64_t)kh * (uint64_t)p.kv_capacity + (uint64_t)slot;
+                float k0, k1;
+                load_kv_head_d64(k_cache, k_scales, hs, p.kv_mode, lane, k0, k1);
+                smKV[t][lane]       = (bfloat)k0;
+                smKV[t][lane + 32u] = (bfloat)k1;
+            } else {
+                smKV[t][lane]       = (bfloat)0.0f;
+                smKV[t][lane + 32u] = (bfloat)0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op_qk.run(tQ, tK, tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint k_pos = kp + lane;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint r = sg * 8u + i;
+            if (r < q_cnt) {
+                uint q_pos = p.pos_offset + q_base + r;
+                bool valid_k = (lane < tile_cnt) && (k_pos <= q_pos) &&
+                               ((p.is_sliding == 0u) || (q_pos < k_pos + p.window_size));
+                float s = valid_k ? (smS[r][lane] * qscale) : -1e38f;
+                float row_max = simd_max(s);
+                float m_old = sm_m[r];
+                float m_new = max(m_old, row_max);
+                float alpha = (m_old > -1e30f && m_new > -1e30f) ? exp2(m_old - m_new) : 0.0f;
+                float p_val = (valid_k && m_new > -1e30f) ? exp2(s - m_new) : 0.0f;
+                float row_l = simd_sum(p_val);
+
+                smP[r][lane] = (bfloat)p_val;
+                smO[r][lane]       *= alpha;
+                smO[r][lane + 32u] *= alpha;
+                if (lane == 0u) {
+                    sm_l[r] = sm_l[r] * alpha + row_l;
+                    sm_m[r] = m_new;
+                }
+            } else {
+                smP[r][lane] = (bfloat)0.0f;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint pass = 0u; pass < 8u; ++pass) {
+            uint t = pass * 4u + sg;
+            if (t < tile_cnt) {
+                uint k_pos_t = kp + t;
+                uint slot = (p.is_sliding != 0u) ? (k_pos_t % p.kv_capacity) : k_pos_t;
+                uint64_t hs = (uint64_t)kh * (uint64_t)p.kv_capacity + (uint64_t)slot;
+                float v0, v1;
+                load_kv_head_d64(v_cache, v_scales, hs, p.kv_mode, lane, v0, v1);
+                smKV[t][lane]       = (bfloat)v0;
+                smKV[t][lane + 32u] = (bfloat)v1;
+            } else {
+                smKV[t][lane]       = (bfloat)0.0f;
+                smKV[t][lane + 32u] = (bfloat)0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op_pv.run(tP, tV, tO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0u; i < 8u; ++i) {
+        uint r = sg * 8u + i;
+        if (r < q_cnt) {
+            uint b = q_base + r;
+            float inv_l = (sm_l[r] > 0.0f) ? (1.0f / sm_l[r]) : 0.0f;
+            float o0 = smO[r][lane] * inv_l;
+            float o1 = smO[r][lane + 32u] * inv_l;
+
+            float rstd = metal::precise::rsqrt(simd_sum(o0 * o0 + o1 * o1) * (1.0f / 64.0f) + p.rms_eps);
+            uint64_t g_off = (uint64_t)b * (uint64_t)p.gate_row_stride + (uint64_t)p.gate_col_offset + (uint64_t)qh * 64ull;
+            float sig0 = sigmoid_f32((float)gate_buf[g_off + lane]);
+            float sig1 = sigmoid_f32((float)gate_buf[g_off + lane + 32u]);
+
+            uint64_t out_off = ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)qh) * 64ull;
+            out[out_off + lane]       = (bfloat)(o0 * rstd * sig0);
+            out[out_off + lane + 32u] = (bfloat)(o1 * rstd * sig1);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Paged KV Variants (64-tok global pages + per-slot SWA rings)
+// ----------------------------------------------------------------------------
+
+kernel void qk_norm_rope_kv_store_paged(
+    device const bfloat* qkvg         [[buffer(0)]],
+    device bfloat* q_out              [[buffer(1)]],
+    device uchar* k_cache             [[buffer(2)]],
+    device uchar* v_cache             [[buffer(3)]],
+    device half2* k_scales            [[buffer(4)]],
+    device half2* v_scales            [[buffer(5)]],
+    device const uint32_t* page_table [[buffer(6)]],
+    device const uint32_t* seq_slots  [[buffer(7)]],
+    device const uint32_t* seq_pos    [[buffer(8)]],
+    constant QkNormRopePagedParams& p [[buffer(9)]],
+    uint tgid                         [[threadgroup_position_in_grid]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
+) {
+    uint heads_per_tok = p.HQ + 2u * p.HK;
+    uint row = tgid * 8u + sg;
+    if (row >= p.B * heads_per_tok) return;
+
+    uint n = row / heads_per_tok;
+    uint h = row - n * heads_per_tok;
+    uint row_stride = 2u * (p.HQ + p.HK) * p.D;
+    device const bfloat* x = qkvg + (uint64_t)n * (uint64_t)row_stride + (uint64_t)h * (uint64_t)p.D;
+
+    uint pos = (p.batched_pos != 0u) ? seq_pos[n] : (p.pos_offset + n);
+    uint slot_id = (p.batched_pos != 0u) ? seq_slots[n] : p.single_slot_id;
+
+    if (h >= p.HQ + p.HK) {
+        uint vh = h - (p.HQ + p.HK);
+        uint64_t hs = paged_kv_head_slot(page_table, slot_id, pos, vh, p.HK, p.kv_capacity, p.is_sliding, p.max_pages_per_seq);
+        float v0 = (lane < p.D) ? (float)x[lane] : 0.0f;
+        float v1 = (lane + 32u < p.D) ? (float)x[lane + 32u] : 0.0f;
+        store_kv_head_d64(v_cache, v_scales, hs, p.kv_mode, lane, v0, v1);
+        return;
+    }
+
+    float v0 = (lane < p.D) ? (float)x[lane] : 0.0f;
+    float v1 = (lane + 32u < p.D) ? (float)x[lane + 32u] : 0.0f;
+    float sum_sq = v0 * v0 + v1 * v1;
+    float rstd = metal::precise::rsqrt(simd_sum(sum_sq) / (float)p.D + p.eps);
+
+    bfloat y0 = (bfloat)(v0 * rstd);
+    bfloat y1 = (bfloat)(v1 * rstd);
+    if (h < p.HQ) {
+        y0 = (bfloat)((float)y0 * p.query_scale);
+        y1 = (bfloat)((float)y1 * p.query_scale);
+    }
+
+    if (p.use_rope != 0u) {
+        float fpos = (float)pos;
+        float half_d = (float)(p.D >> 1);
+        {
+            float self = (float)y0;
+            float other = simd_shuffle_xor(self, 1);
+            float inv_freq = metal::precise::exp2(-((float)(lane >> 1) / half_d) * p.log2_base);
+            float theta = fpos * inv_freq;
+            float c = metal::precise::cos(theta);
+            float s = metal::precise::sin(theta);
+            y0 = (bfloat)(((lane & 1u) == 0u) ? (self * c - other * s) : (other * s + self * c));
+        }
+        {
+            uint d1 = lane + 32u;
+            float self = (float)y1;
+            float other = simd_shuffle_xor(self, 1);
+            float inv_freq = metal::precise::exp2(-((float)(d1 >> 1) / half_d) * p.log2_base);
+            float theta = fpos * inv_freq;
+            float c = metal::precise::cos(theta);
+            float s = metal::precise::sin(theta);
+            y1 = (bfloat)(((d1 & 1u) == 0u) ? (self * c - other * s) : (other * s + self * c));
+        }
+    }
+
+    if (h < p.HQ) {
+        uint64_t q_off = ((uint64_t)n * (uint64_t)p.HQ + (uint64_t)h) * (uint64_t)p.D;
+        if (lane < p.D) q_out[q_off + lane] = y0;
+        if (lane + 32u < p.D) q_out[q_off + lane + 32u] = y1;
+    } else {
+        uint kh = h - p.HQ;
+        uint64_t hs = paged_kv_head_slot(page_table, slot_id, pos, kh, p.HK, p.kv_capacity, p.is_sliding, p.max_pages_per_seq);
+        store_kv_head_d64(k_cache, k_scales, hs, p.kv_mode, lane, (float)y0, (float)y1);
+    }
+}
+
+kernel void flash_decode_gqa_gate_paged(
+    device const bfloat* Q             [[buffer(0)]],
+    device const uchar* k_cache        [[buffer(1)]],
+    device const uchar* v_cache        [[buffer(2)]],
+    device const half2* k_scales       [[buffer(3)]],
+    device const half2* v_scales       [[buffer(4)]],
+    device const bfloat* gate_buf      [[buffer(5)]],
+    device bfloat* out                 [[buffer(6)]],
+    device const uint32_t* page_table  [[buffer(7)]],
+    device const uint32_t* seq_slots   [[buffer(8)]],
+    device const uint32_t* seq_pos     [[buffer(9)]],
+    constant FlashDecodePagedParams& p [[buffer(10)]],
+    uint2 tgid                         [[threadgroup_position_in_grid]],
+    uint sg                            [[simdgroup_index_in_threadgroup]],
+    uint lane                          [[thread_index_in_simdgroup]]
+) {
+    uint kh = tgid.x;
+    uint b  = tgid.y;
+    if (kh >= p.HK || b >= p.B) return;
+
+    uint gqa = p.HQ / p.HK;
+    uint q_pos   = (p.batched_pos != 0u) ? seq_pos[b]   : (p.pos_offset + b);
+    uint slot_id = (p.batched_pos != 0u) ? seq_slots[b] : p.single_slot_id;
+    uint p_start = (p.is_sliding != 0u && q_pos + 1u > p.window_size) ? (q_pos + 1u - p.window_size) : 0u;
+    uint p_end   = q_pos + 1u;
+
+    threadgroup float sm_k[8][64];
+    threadgroup float sm_v[8][64];
+
+    for (uint g_base = 0u; g_base < gqa; g_base += 8u) {
+        uint g = g_base + sg;
+        bool active_q = (g < gqa);
+        uint qh = kh * gqa + g;
+
+        float q0 = 0.0f, q1 = 0.0f;
+        if (active_q) {
+            uint64_t q_off = ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)qh) * 64ull;
+            q0 = (float)Q[q_off + lane] * p.attn_scale;
+            q1 = (float)Q[q_off + lane + 32u] * p.attn_scale;
+        }
+
+        float m_i = -INFINITY;
+        float l_i = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f;
+
+        for (uint kp = p_start; kp < p_end; kp += 8u) {
+            uint tile_cnt = min(8u, p_end - kp);
+            if (sg < tile_cnt) {
+                uint pos_t = kp + sg;
+                uint64_t hs = paged_kv_head_slot(page_table, slot_id, pos_t, kh, p.HK, p.kv_capacity, p.is_sliding, p.max_pages_per_seq);
+                float k0, k1, v0, v1;
+                load_kv_head_d64(k_cache, k_scales, hs, p.kv_mode, lane, k0, k1);
+                load_kv_head_d64(v_cache, v_scales, hs, p.kv_mode, lane, v0, v1);
+                sm_k[sg][lane]       = k0;
+                sm_k[sg][lane + 32u] = k1;
+                sm_v[sg][lane]       = v0;
+                sm_v[sg][lane + 32u] = v1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (active_q) {
+                for (uint t = 0u; t < tile_cnt; ++t) {
+                    float dot = simd_sum(q0 * sm_k[t][lane] + q1 * sm_k[t][lane + 32u]);
+                    float m_new = max(m_i, dot);
+                    float alpha = (m_i > -INFINITY) ? metal::precise::exp(m_i - m_new) : 0.0f;
+                    float pw = metal::precise::exp(dot - m_new);
+                    l_i = l_i * alpha + pw;
+                    o0 = o0 * alpha + pw * sm_v[t][lane];
+                    o1 = o1 * alpha + pw * sm_v[t][lane + 32u];
+                    m_i = m_new;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (active_q) {
+            float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            o0 *= inv_l;
+            o1 *= inv_l;
+
+            float rstd = metal::precise::rsqrt(simd_sum(o0 * o0 + o1 * o1) * (1.0f / 64.0f) + p.rms_eps);
+            uint64_t g_off = (uint64_t)b * (uint64_t)p.gate_row_stride + (uint64_t)p.gate_col_offset + (uint64_t)qh * 64ull;
+            float sig0 = sigmoid_f32((float)gate_buf[g_off + lane]);
+            float sig1 = sigmoid_f32((float)gate_buf[g_off + lane + 32u]);
+
+            uint64_t out_off = ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)qh) * 64ull;
+            out[out_off + lane]       = (bfloat)(o0 * rstd * sig0);
+            out[out_off + lane + 32u] = (bfloat)(o1 * rstd * sig1);
+        }
+    }
+}
+
+kernel void flash_decode_splitk_paged(
+    device const bfloat* Q             [[buffer(0)]],
+    device const uchar* k_cache        [[buffer(1)]],
+    device const uchar* v_cache        [[buffer(2)]],
+    device const half2* k_scales       [[buffer(3)]],
+    device const half2* v_scales       [[buffer(4)]],
+    device float* partial_o            [[buffer(5)]],
+    device float2* partial_ml          [[buffer(6)]],
+    device const uint32_t* page_table  [[buffer(7)]],
+    device const uint32_t* seq_slots   [[buffer(8)]],
+    device const uint32_t* seq_pos     [[buffer(9)]],
+    constant FlashDecodePagedParams& p [[buffer(10)]],
+    uint3 tgid                         [[threadgroup_position_in_grid]],
+    uint sg                            [[simdgroup_index_in_threadgroup]],
+    uint lane                          [[thread_index_in_simdgroup]]
+) {
+    uint sp = tgid.x;
+    uint kh = tgid.y;
+    uint b  = tgid.z;
+    if (sp >= p.num_splits || kh >= p.HK || b >= p.B) return;
+
+    uint gqa = p.HQ / p.HK;
+    uint q_pos   = (p.batched_pos != 0u) ? seq_pos[b]   : (p.pos_offset + b);
+    uint slot_id = (p.batched_pos != 0u) ? seq_slots[b] : p.single_slot_id;
+    uint p_start = (p.is_sliding != 0u && q_pos + 1u > p.window_size) ? (q_pos + 1u - p.window_size) : 0u;
+    uint p_end   = q_pos + 1u;
+    uint total_len = p_end - p_start;
+
+    uint chunk = (total_len + p.num_splits - 1u) / p.num_splits;
+    uint sp_start = p_start + min(sp * chunk, total_len);
+    uint sp_end   = p_start + min((sp + 1u) * chunk, total_len);
+
+    threadgroup float sm_k[8][64];
+    threadgroup float sm_v[8][64];
+
+    for (uint g_base = 0u; g_base < gqa; g_base += 8u) {
+        uint g = g_base + sg;
+        bool active_q = (g < gqa);
+        uint qh = kh * gqa + g;
+
+        float q0 = 0.0f, q1 = 0.0f;
+        if (active_q) {
+            uint64_t q_off = ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)qh) * 64ull;
+            q0 = (float)Q[q_off + lane] * p.attn_scale;
+            q1 = (float)Q[q_off + lane + 32u] * p.attn_scale;
+        }
+
+        float m_i = -INFINITY;
+        float l_i = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f;
+
+        for (uint kp = sp_start; kp < sp_end; kp += 8u) {
+            uint tile_cnt = min(8u, sp_end - kp);
+            if (sg < tile_cnt) {
+                uint pos_t = kp + sg;
+                uint64_t hs = paged_kv_head_slot(page_table, slot_id, pos_t, kh, p.HK, p.kv_capacity, p.is_sliding, p.max_pages_per_seq);
+                float k0, k1, v0, v1;
+                load_kv_head_d64(k_cache, k_scales, hs, p.kv_mode, lane, k0, k1);
+                load_kv_head_d64(v_cache, v_scales, hs, p.kv_mode, lane, v0, v1);
+                sm_k[sg][lane]       = k0;
+                sm_k[sg][lane + 32u] = k1;
+                sm_v[sg][lane]       = v0;
+                sm_v[sg][lane + 32u] = v1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (active_q) {
+                for (uint t = 0u; t < tile_cnt; ++t) {
+                    float dot = simd_sum(q0 * sm_k[t][lane] + q1 * sm_k[t][lane + 32u]);
+                    float m_new = max(m_i, dot);
+                    float alpha = (m_i > -INFINITY) ? metal::precise::exp(m_i - m_new) : 0.0f;
+                    float pw = metal::precise::exp(dot - m_new);
+                    l_i = l_i * alpha + pw;
+                    o0 = o0 * alpha + pw * sm_v[t][lane];
+                    o1 = o1 * alpha + pw * sm_v[t][lane + 32u];
+                    m_i = m_new;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (active_q) {
+            uint64_t idx = ((uint64_t)b * (uint64_t)p.num_splits + (uint64_t)sp) * (uint64_t)p.HQ + (uint64_t)qh;
+            float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            partial_o[idx * 64ull + lane]       = o0 * inv_l;
+            partial_o[idx * 64ull + lane + 32u] = o1 * inv_l;
+            if (lane == 0u) {
+                partial_ml[idx] = float2(m_i, l_i);
+            }
+        }
+    }
+}
+
+kernel void flash_prefill_gqa_gate_paged(
+    device const bfloat* Q              [[buffer(0)]],
+    device const uchar* k_cache         [[buffer(1)]],
+    device const uchar* v_cache         [[buffer(2)]],
+    device const half2* k_scales        [[buffer(3)]],
+    device const half2* v_scales        [[buffer(4)]],
+    device const bfloat* gate_buf       [[buffer(5)]],
+    device bfloat* out                  [[buffer(6)]],
+    device const uint32_t* page_table   [[buffer(7)]],
+    constant FlashPrefillPagedParams& p [[buffer(8)]],
+    uint2 tgid                          [[threadgroup_position_in_grid]],
+    uint tid                            [[thread_index_in_threadgroup]],
+    uint sg                             [[simdgroup_index_in_threadgroup]],
+    uint lane                           [[thread_index_in_simdgroup]]
+) {
+    uint q_base = tgid.x * 32u;
+    uint qh = tgid.y;
+    if (q_base >= p.B || qh >= p.HQ) return;
+
+    uint gqa = p.HQ / p.HK;
+    uint kh = qh / gqa;
+    uint q_cnt = min(32u, p.B - q_base);
+
+    uint q_base64 = q_base & ~63u;
+    uint p_min = (p.is_sliding != 0u && (p.pos_offset + q_base64 + 1u) > p.window_size)
+                     ? (p.pos_offset + q_base64 + 1u - p.window_size)
+                     : 0u;
+    uint p_max = p.pos_offset + q_base + q_cnt;
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        32, 32, 64,
+        false, true, false,
+        matmul2d_descriptor::mode::multiply
+    );
+    constexpr auto desc_pv = matmul2d_descriptor(
+        32, 64, 32,
+        false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+    threadgroup bfloat smQ[32][64];
+    threadgroup bfloat smKV[32][64];
+    threadgroup float  smS[32][32];
+    threadgroup bfloat smP[32][32];
+    threadgroup float  smO[32][64];
+    threadgroup float  sm_m[32];
+    threadgroup float  sm_l[32];
+
+    auto tQ  = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smQ[0][0],  extents<int32_t, 64, 32>());
+    auto tK  = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smKV[0][0], extents<int32_t, 64, 32>());
+    auto tV  = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smKV[0][0], extents<int32_t, 64, 32>());
+    auto tS  = tensor<threadgroup float,  extents<int32_t, 32, 32>, tensor_inline>(&smS[0][0],  extents<int32_t, 32, 32>());
+    auto tP  = tensor<threadgroup bfloat, extents<int32_t, 32, 32>, tensor_inline>(&smP[0][0],  extents<int32_t, 32, 32>());
+    auto tO  = tensor<threadgroup float,  extents<int32_t, 64, 32>, tensor_inline>(&smO[0][0],  extents<int32_t, 64, 32>());
+
+    uint qr = tid >> 2;
+    uint qc = (tid & 3u) << 4;
+    if (qr < q_cnt) {
+        uint64_t q_off = ((uint64_t)(q_base + qr) * (uint64_t)p.HQ + (uint64_t)qh) * 64ull + qc;
+        *(threadgroup ulong2*)&smQ[qr][qc]      = *(device const ulong2*)(Q + q_off);
+        *(threadgroup ulong2*)&smQ[qr][qc + 8u] = *(device const ulong2*)(Q + q_off + 8u);
+    } else {
+        *(threadgroup ulong2*)&smQ[qr][qc]      = ulong2(0ull);
+        *(threadgroup ulong2*)&smQ[qr][qc + 8u] = ulong2(0ull);
+    }
+    for (uint j = 0u; j < 16u; ++j) smO[qr][qc + j] = 0.0f;
+    if (tid < 32u) {
+        sm_m[tid] = -1e38f;
+        sm_l[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    float qscale = p.attn_scale * LOG2E;
+
+    for (uint kp = p_min; kp < p_max; kp += 32u) {
+        uint tile_cnt = min(32u, p_max - kp);
+
+        for (uint pass = 0u; pass < 8u; ++pass) {
+            uint t = pass * 4u + sg;
+            if (t < tile_cnt) {
+                uint k_pos = kp + t;
+                uint64_t hs = paged_kv_head_slot(page_table, p.slot_id, k_pos, kh, p.HK, p.kv_capacity, p.is_sliding, p.max_pages_per_seq);
+                float k0, k1;
+                load_kv_head_d64(k_cache, k_scales, hs, p.kv_mode, lane, k0, k1);
+                smKV[t][lane]       = (bfloat)k0;
+                smKV[t][lane + 32u] = (bfloat)k1;
+            } else {
+                smKV[t][lane]       = (bfloat)0.0f;
+                smKV[t][lane + 32u] = (bfloat)0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op_qk.run(tQ, tK, tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint k_pos = kp + lane;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint r = sg * 8u + i;
+            if (r < q_cnt) {
+                uint q_pos = p.pos_offset + q_base + r;
+                bool valid_k = (lane < tile_cnt) && (k_pos <= q_pos) &&
+                               ((p.is_sliding == 0u) || (q_pos < k_pos + p.window_size));
+                float s = valid_k ? (smS[r][lane] * qscale) : -1e38f;
+                float row_max = simd_max(s);
+                float m_old = sm_m[r];
+                float m_new = max(m_old, row_max);
+                float alpha = (m_old > -1e30f && m_new > -1e30f) ? exp2(m_old - m_new) : 0.0f;
+                float p_val = (valid_k && m_new > -1e30f) ? exp2(s - m_new) : 0.0f;
+                float row_l = simd_sum(p_val);
+
+                smP[r][lane] = (bfloat)p_val;
+                smO[r][lane]       *= alpha;
+                smO[r][lane + 32u] *= alpha;
+                if (lane == 0u) {
+                    sm_l[r] = sm_l[r] * alpha + row_l;
+                    sm_m[r] = m_new;
+                }
+            } else {
+                smP[r][lane] = (bfloat)0.0f;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint pass = 0u; pass < 8u; ++pass) {
+            uint t = pass * 4u + sg;
+            if (t < tile_cnt) {
+                uint k_pos_t = kp + t;
+                uint64_t hs = paged_kv_head_slot(page_table, p.slot_id, k_pos_t, kh, p.HK, p.kv_capacity, p.is_sliding, p.max_pages_per_seq);
+                float v0, v1;
+                load_kv_head_d64(v_cache, v_scales, hs, p.kv_mode, lane, v0, v1);
+                smKV[t][lane]       = (bfloat)v0;
+                smKV[t][lane + 32u] = (bfloat)v1;
+            } else {
+                smKV[t][lane]       = (bfloat)0.0f;
+                smKV[t][lane + 32u] = (bfloat)0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op_pv.run(tP, tV, tO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0u; i < 8u; ++i) {
+        uint r = sg * 8u + i;
+        if (r < q_cnt) {
+            uint b = q_base + r;
+            float inv_l = (sm_l[r] > 0.0f) ? (1.0f / sm_l[r]) : 0.0f;
+            float o0 = smO[r][lane] * inv_l;
+            float o1 = smO[r][lane + 32u] * inv_l;
+
+            float rstd = metal::precise::rsqrt(simd_sum(o0 * o0 + o1 * o1) * (1.0f / 64.0f) + p.rms_eps);
+            uint64_t g_off = (uint64_t)b * (uint64_t)p.gate_row_stride + (uint64_t)p.gate_col_offset + (uint64_t)qh * 64ull;
+            float sig0 = sigmoid_f32((float)gate_buf[g_off + lane]);
+            float sig1 = sigmoid_f32((float)gate_buf[g_off + lane + 32u]);
+
+            uint64_t out_off = ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)qh) * 64ull;
+            out[out_off + lane]       = (bfloat)(o0 * rstd * sig0);
+            out[out_off + lane + 32u] = (bfloat)(o1 * rstd * sig1);
+        }
+    }
+}
+
+inline void load_kv_row_half_d64(
+    device const uchar* kv_cache,
+    device const half2* kv_scales,
+    uint64_t hs,
+    uint kv_mode,
+    uint half_idx,
+    threadgroup bfloat* dst_row
+) {
+    uint qc = half_idx << 5;
+    if (kv_mode == KV_MODE_BF16) {
+        device const bfloat* ptr = (device const bfloat*)kv_cache + hs * 64ull + qc;
+        *(threadgroup ulong2*)(dst_row + qc)       = *(device const ulong2*)(ptr);
+        *(threadgroup ulong2*)(dst_row + qc + 8u)  = *(device const ulong2*)(ptr + 8u);
+        *(threadgroup ulong2*)(dst_row + qc + 16u) = *(device const ulong2*)(ptr + 16u);
+        *(threadgroup ulong2*)(dst_row + qc + 24u) = *(device const ulong2*)(ptr + 24u);
+    } else if (kv_mode == KV_MODE_FP8) {
+        device const uchar* ptr = kv_cache + hs * 64ull + qc;
+        uint4 b0 = *(device const uint4*)(ptr);
+        uint4 b1 = *(device const uint4*)(ptr + 16u);
+        uint words[8] = { b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w };
+        #pragma clang loop unroll(full)
+        for (uint w = 0u; w < 8u; ++w) {
+            uint wd = words[w];
+            bfloat4 bv = bfloat4(float4(
+                fp8_e4m3_to_float((uchar)(wd      )),
+                fp8_e4m3_to_float((uchar)(wd >>  8)),
+                fp8_e4m3_to_float((uchar)(wd >> 16)),
+                fp8_e4m3_to_float((uchar)(wd >> 24))
+            ));
+            *(threadgroup ulong*)(dst_row + qc + w * 4u) = as_type<ulong>(bv);
+        }
+    } else {
+        uint base_d = half_idx << 4;
+        device const uchar* ptr = kv_cache + hs * 32ull + base_d;
+        uint4 raw = *(device const uint4*)(ptr);
+        half2 sc = kv_scales[hs];
+        float s = (float)sc.x;
+        float b = (float)sc.y;
+        uint words[4] = { raw.x, raw.y, raw.z, raw.w };
+        #pragma clang loop unroll(full)
+        for (uint w = 0u; w < 4u; ++w) {
+            uint wd = words[w];
+            uchar p0 = (uchar)(wd      );
+            uchar p1 = (uchar)(wd >>  8);
+            uchar p2 = (uchar)(wd >> 16);
+            uchar p3 = (uchar)(wd >> 24);
+            bfloat4 lo = bfloat4(float4(
+                fma(s, (float)(p0 & 0xFu), b),
+                fma(s, (float)(p1 & 0xFu), b),
+                fma(s, (float)(p2 & 0xFu), b),
+                fma(s, (float)(p3 & 0xFu), b)
+            ));
+            bfloat4 hi = bfloat4(float4(
+                fma(s, (float)(p0 >> 4), b),
+                fma(s, (float)(p1 >> 4), b),
+                fma(s, (float)(p2 >> 4), b),
+                fma(s, (float)(p3 >> 4), b)
+            ));
+            *(threadgroup ulong*)(dst_row + base_d + w * 4u)       = as_type<ulong>(lo);
+            *(threadgroup ulong*)(dst_row + base_d + w * 4u + 32u) = as_type<ulong>(hi);
+        }
+    }
+}
+
+kernel void flash_prefill_gqa_gate_v2(
+    device const bfloat* Q         [[buffer(0)]],
+    device const uchar* k_cache    [[buffer(1)]],
+    device const uchar* v_cache    [[buffer(2)]],
+    device const half2* k_scales   [[buffer(3)]],
+    device const half2* v_scales   [[buffer(4)]],
+    device const bfloat* gate_buf  [[buffer(5)]],
+    device bfloat* out             [[buffer(6)]],
+    constant FlashPrefillParams& p [[buffer(7)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint q_base = tgid.x * 64u;
+    uint qh = tgid.y;
+    if (q_base >= p.B || qh >= p.HQ) return;
+
+    uint gqa = p.HQ / p.HK;
+    uint kh = qh / gqa;
+    uint q_cnt = min(64u, p.B - q_base);
+    bool has_half1 = (q_cnt > 32u);
+
+    uint p_min = (p.is_sliding != 0u && (p.pos_offset + q_base + 1u) > p.window_size)
+                     ? (p.pos_offset + q_base + 1u - p.window_size)
+                     : 0u;
+    uint p_max = p.pos_offset + q_base + q_cnt;
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        32, 64, 64,
+        false, true, false,
+        matmul2d_descriptor::mode::multiply
+    );
+    constexpr auto desc_pv = matmul2d_descriptor(
+        32, 64, 64,
+        false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+    threadgroup bfloat smQ[64][64];
+    threadgroup bfloat smKV[64][64];
+    threadgroup bfloat smP0[32][64];
+    threadgroup bfloat smP1[32][64];
+    threadgroup union {
+        float smS[32][64];
+        float sm_alpha[32];
+    } smW;
+
+    auto tQ0 = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smQ[0][0],     extents<int32_t, 64, 32>());
+    auto tQ1 = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smQ[32][0],    extents<int32_t, 64, 32>());
+    auto tKV = tensor<threadgroup bfloat, extents<int32_t, 64, 64>, tensor_inline>(&smKV[0][0],    extents<int32_t, 64, 64>());
+    auto tP0 = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smP0[0][0],    extents<int32_t, 64, 32>());
+    auto tP1 = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smP1[0][0],    extents<int32_t, 64, 32>());
+    auto tS  = tensor<threadgroup float,  extents<int32_t, 64, 32>, tensor_inline>(&smW.smS[0][0], extents<int32_t, 64, 32>());
+
+    auto cO0 = op_pv.get_destination_cooperative_tensor<decltype(tP0), decltype(tKV), float>();
+    auto cO1 = op_pv.get_destination_cooperative_tensor<decltype(tP1), decltype(tKV), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+        if (cO0.is_valid_element(i)) { cO0[i] = 0.0f; cO1[i] = 0.0f; }
+    }
+
+    uint qr = tid >> 1;
+    uint qh_half = tid & 1u;
+    uint qc = qh_half << 5;
+    if (qr < q_cnt) {
+        uint64_t q_off = ((uint64_t)(q_base + qr) * (uint64_t)p.HQ + (uint64_t)qh) * 64ull + qc;
+        *(threadgroup ulong2*)&smQ[qr][qc]       = *(device const ulong2*)(Q + q_off);
+        *(threadgroup ulong2*)&smQ[qr][qc + 8u]  = *(device const ulong2*)(Q + q_off + 8u);
+        *(threadgroup ulong2*)&smQ[qr][qc + 16u] = *(device const ulong2*)(Q + q_off + 16u);
+        *(threadgroup ulong2*)&smQ[qr][qc + 24u] = *(device const ulong2*)(Q + q_off + 24u);
+    } else {
+        *(threadgroup ulong2*)&smQ[qr][qc]       = ulong2(0ull);
+        *(threadgroup ulong2*)&smQ[qr][qc + 8u]  = ulong2(0ull);
+        *(threadgroup ulong2*)&smQ[qr][qc + 16u] = ulong2(0ull);
+        *(threadgroup ulong2*)&smQ[qr][qc + 24u] = ulong2(0ull);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m0[8], l0[8], m1[8], l1[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        m0[i] = -1e38f; l0[i] = 0.0f;
+        m1[i] = -1e38f; l1[i] = 0.0f;
+    }
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    float qscale = p.attn_scale * LOG2E;
+
+    for (uint kp = p_min; kp < p_max; kp += 64u) {
+        uint tile_cnt = min(64u, p_max - kp);
+
+        if (qr < tile_cnt) {
+            uint k_pos = kp + qr;
+            uint slot = (p.is_sliding != 0u) ? (k_pos % p.kv_capacity) : k_pos;
+            uint64_t hs = (uint64_t)kh * (uint64_t)p.kv_capacity + (uint64_t)slot;
+            load_kv_row_half_d64(k_cache, k_scales, hs, p.kv_mode, qh_half, &smKV[qr][0]);
+        } else {
+            *(threadgroup ulong2*)&smKV[qr][qc]       = ulong2(0ull);
+            *(threadgroup ulong2*)&smKV[qr][qc + 8u]  = ulong2(0ull);
+            *(threadgroup ulong2*)&smKV[qr][qc + 16u] = ulong2(0ull);
+            *(threadgroup ulong2*)&smKV[qr][qc + 24u] = ulong2(0ull);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op_qk.run(tQ0, tKV, tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint k_pos0 = kp + lane;
+        uint k_pos1 = kp + lane + 32u;
+        float a0_reg[8];
+        for (uint i = 0u; i < 8u; ++i) {
+            uint r = sg * 8u + i;
+            if (r < q_cnt) {
+                uint q_pos = p.pos_offset + q_base + r;
+                bool v0 = (lane < tile_cnt) && (k_pos0 <= q_pos) &&
+                          ((p.is_sliding == 0u) || (q_pos < k_pos0 + p.window_size));
+                bool v1 = ((lane + 32u) < tile_cnt) && (k_pos1 <= q_pos) &&
+                          ((p.is_sliding == 0u) || (q_pos < k_pos1 + p.window_size));
+                float s0 = v0 ? (smW.smS[r][lane] * qscale) : -1e38f;
+                float s1 = v1 ? (smW.smS[r][lane + 32u] * qscale) : -1e38f;
+                float m_new = max(m0[i], simd_max(max(s0, s1)));
+                float alpha = (m0[i] > -1e30f && m_new > -1e30f) ? exp2(m0[i] - m_new) : 0.0f;
+                float p0 = (v0 && m_new > -1e30f) ? exp2(s0 - m_new) : 0.0f;
+                float p1 = (v1 && m_new > -1e30f) ? exp2(s1 - m_new) : 0.0f;
+                l0[i] = l0[i] * alpha + simd_sum(p0 + p1);
+                m0[i] = m_new;
+                a0_reg[i] = alpha;
+                smP0[r][lane]       = (bfloat)p0;
+                smP0[r][lane + 32u] = (bfloat)p1;
+            } else {
+                a0_reg[i] = 1.0f;
+                smP0[r][lane]       = (bfloat)0.0f;
+                smP0[r][lane + 32u] = (bfloat)0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            for (uint i = 0u; i < 8u; ++i) smW.sm_alpha[sg * 8u + i] = a0_reg[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+            if (cO0.is_valid_element(i)) {
+                auto idx = cO0.get_multidimensional_index(i);
+                cO0[i] *= smW.sm_alpha[(uint)idx[1]];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (has_half1) {
+            op_qk.run(tQ1, tKV, tS);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float a1_reg[8];
+            for (uint i = 0u; i < 8u; ++i) {
+                uint r = sg * 8u + i;
+                uint rq = 32u + r;
+                if (rq < q_cnt) {
+                    uint q_pos = p.pos_offset + q_base + rq;
+                    bool v0 = (lane < tile_cnt) && (k_pos0 <= q_pos) &&
+                              ((p.is_sliding == 0u) || (q_pos < k_pos0 + p.window_size));
+                    bool v1 = ((lane + 32u) < tile_cnt) && (k_pos1 <= q_pos) &&
+                              ((p.is_sliding == 0u) || (q_pos < k_pos1 + p.window_size));
+                    float s0 = v0 ? (smW.smS[r][lane] * qscale) : -1e38f;
+                    float s1 = v1 ? (smW.smS[r][lane + 32u] * qscale) : -1e38f;
+                    float m_new = max(m1[i], simd_max(max(s0, s1)));
+                    float alpha = (m1[i] > -1e30f && m_new > -1e30f) ? exp2(m1[i] - m_new) : 0.0f;
+                    float p0 = (v0 && m_new > -1e30f) ? exp2(s0 - m_new) : 0.0f;
+                    float p1 = (v1 && m_new > -1e30f) ? exp2(s1 - m_new) : 0.0f;
+                    l1[i] = l1[i] * alpha + simd_sum(p0 + p1);
+                    m1[i] = m_new;
+                    a1_reg[i] = alpha;
+                    smP1[r][lane]       = (bfloat)p0;
+                    smP1[r][lane + 32u] = (bfloat)p1;
+                } else {
+                    a1_reg[i] = 1.0f;
+                    smP1[r][lane]       = (bfloat)0.0f;
+                    smP1[r][lane + 32u] = (bfloat)0.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0u) {
+                for (uint i = 0u; i < 8u; ++i) smW.sm_alpha[sg * 8u + i] = a1_reg[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cO1.get_capacity(); ++i) {
+                if (cO1.is_valid_element(i)) {
+                    auto idx = cO1.get_multidimensional_index(i);
+                    cO1[i] *= smW.sm_alpha[(uint)idx[1]];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (qr < tile_cnt) {
+            uint k_pos = kp + qr;
+            uint slot = (p.is_sliding != 0u) ? (k_pos % p.kv_capacity) : k_pos;
+            uint64_t hs = (uint64_t)kh * (uint64_t)p.kv_capacity + (uint64_t)slot;
+            load_kv_row_half_d64(v_cache, v_scales, hs, p.kv_mode, qh_half, &smKV[qr][0]);
+        } else {
+            *(threadgroup ulong2*)&smKV[qr][qc]       = ulong2(0ull);
+            *(threadgroup ulong2*)&smKV[qr][qc + 8u]  = ulong2(0ull);
+            *(threadgroup ulong2*)&smKV[qr][qc + 16u] = ulong2(0ull);
+            *(threadgroup ulong2*)&smKV[qr][qc + 24u] = ulong2(0ull);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op_pv.run(tP0, tKV, cO0);
+        if (has_half1) {
+            op_pv.run(tP1, tKV, cO1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    cO0.store(tS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 0u; i < 8u; ++i) {
+        uint r = sg * 8u + i;
+        if (r < q_cnt) {
+            uint b = q_base + r;
+            float inv_l = (l0[i] > 0.0f) ? (1.0f / l0[i]) : 0.0f;
+            float o0 = smW.smS[r][lane] * inv_l;
+            float o1 = smW.smS[r][lane + 32u] * inv_l;
+            float rstd = metal::precise::rsqrt(simd_sum(o0 * o0 + o1 * o1) * (1.0f / 64.0f) + p.rms_eps);
+            uint64_t g_off = (uint64_t)b * (uint64_t)p.gate_row_stride + (uint64_t)p.gate_col_offset + (uint64_t)qh * 64ull;
+            uint64_t out_off = ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)qh) * 64ull;
+            out[out_off + lane]       = (bfloat)(o0 * rstd * sigmoid_f32((float)gate_buf[g_off + lane]));
+            out[out_off + lane + 32u] = (bfloat)(o1 * rstd * sigmoid_f32((float)gate_buf[g_off + lane + 32u]));
+        }
+    }
+
+    if (has_half1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cO1.store(tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0u; i < 8u; ++i) {
+            uint r = sg * 8u + i;
+            uint rq = 32u + r;
+            if (rq < q_cnt) {
+                uint b = q_base + rq;
+                float inv_l = (l1[i] > 0.0f) ? (1.0f / l1[i]) : 0.0f;
+                float o0 = smW.smS[r][lane] * inv_l;
+                float o1 = smW.smS[r][lane + 32u] * inv_l;
+                float rstd = metal::precise::rsqrt(simd_sum(o0 * o0 + o1 * o1) * (1.0f / 64.0f) + p.rms_eps);
+                uint64_t g_off = (uint64_t)b * (uint64_t)p.gate_row_stride + (uint64_t)p.gate_col_offset + (uint64_t)qh * 64ull;
+                uint64_t out_off = ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)qh) * 64ull;
+                out[out_off + lane]       = (bfloat)(o0 * rstd * sigmoid_f32((float)gate_buf[g_off + lane]));
+                out[out_off + lane + 32u] = (bfloat)(o1 * rstd * sigmoid_f32((float)gate_buf[g_off + lane + 32u]));
+            }
+        }
+    }
+}
