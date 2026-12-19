@@ -21,6 +21,8 @@ struct QkNormRopeParams {
     float eps;            // 1e-5
     float query_scale;    // 5.4730064863875
     float log2_base;      // log2(500000.0)
+    uint32_t tree_mode;   // 0 = linear (pos_offset + n), 1 = tree (pos_offset + tree_depths[n])
+    uint32_t tree_depths[16];
 };
 
 struct FlashDecodeParams {
@@ -38,6 +40,28 @@ struct FlashDecodeParams {
     uint32_t gate_col_offset; // (HQ+2*HK)*D when in-place from qkvg
     float attn_scale;         // 1 / sqrt(64) = 0.125
     float rms_eps;            // 1e-5
+    uint32_t tree_mode;       // 0 = linear causal, 1 = arbitrary tree mask (B <= 16)
+    uint32_t tree_depths[16];
+    uint32_t tree_masks[16];  // bit j = 1 iff tree node j is ancestor of node b (or j == b)
+};
+
+struct KvCompactLayerDesc {
+    uint64_t k_addr;
+    uint64_t v_addr;
+    uint64_t k_scales_addr;
+    uint64_t v_scales_addr;
+    uint32_t kv_capacity;
+    uint32_t is_sliding;
+};
+
+struct KvCompactParams {
+    uint32_t HK;
+    uint32_t num_layers;
+    uint32_t pos_before;
+    uint32_t kv_mode;
+    uint32_t n_keep;
+    uint32_t _pad;
+    uint32_t path[16];
 };
 
 struct FlashPrefillParams {
@@ -144,8 +168,9 @@ kernel void qk_norm_rope_kv_store(
     uint row_stride = 2u * (p.HQ + p.HK) * p.D;
     device const bfloat* x = qkvg + (uint64_t)n * (uint64_t)row_stride + (uint64_t)h * (uint64_t)p.D;
 
-    uint pos = p.pos_offset + n;
-    uint slot = (p.is_sliding != 0u) ? (pos % p.kv_capacity) : pos;
+    uint slot_pos = p.pos_offset + n;
+    uint pos = (p.tree_mode != 0u && n < 16u) ? (p.pos_offset + p.tree_depths[n]) : slot_pos;
+    uint slot = (p.is_sliding != 0u) ? (slot_pos % p.kv_capacity) : slot_pos;
 
     if (h >= p.HQ + p.HK) {
         uint vh = h - (p.HQ + p.HK);
@@ -226,9 +251,10 @@ kernel void flash_decode_gqa_gate(
     if (kh >= p.HK || b >= p.B) return;
 
     uint gqa = p.HQ / p.HK;
-    uint q_pos = p.pos_offset + b;
+    uint q_pos = (p.tree_mode != 0u && b < 16u) ? (p.pos_offset + p.tree_depths[b]) : (p.pos_offset + b);
     uint p_start = (p.is_sliding != 0u && q_pos + 1u > p.window_size) ? (q_pos + 1u - p.window_size) : 0u;
-    uint p_end = q_pos + 1u;
+    uint p_end = (p.tree_mode != 0u) ? (p.pos_offset + p.B) : (q_pos + 1u);
+    uint t_mask = (p.tree_mode != 0u && b < 16u) ? p.tree_masks[b] : 0xFFFFu;
 
     threadgroup float sm_k[8][64];
     threadgroup float sm_v[8][64];
@@ -267,6 +293,13 @@ kernel void flash_decode_gqa_gate(
 
             if (active_q) {
                 for (uint t = 0u; t < tile_cnt; ++t) {
+                    if (p.tree_mode != 0u) {
+                        uint pos_t = kp + t;
+                        if (pos_t >= p.pos_offset) {
+                            uint j = pos_t - p.pos_offset;
+                            if (j >= 16u || ((t_mask >> j) & 1u) == 0u) continue;
+                        }
+                    }
                     float dot = simd_sum(q0 * sm_k[t][lane] + q1 * sm_k[t][lane + 32u]);
                     float m_new = max(m_i, dot);
                     float alpha = (m_i > -INFINITY) ? metal::precise::exp(m_i - m_new) : 0.0f;
@@ -320,9 +353,10 @@ kernel void flash_decode_splitk(
     if (sp >= p.num_splits || kh >= p.HK || b >= p.B) return;
 
     uint gqa = p.HQ / p.HK;
-    uint q_pos = p.pos_offset + b;
+    uint q_pos = (p.tree_mode != 0u && b < 16u) ? (p.pos_offset + p.tree_depths[b]) : (p.pos_offset + b);
     uint p_start = (p.is_sliding != 0u && q_pos + 1u > p.window_size) ? (q_pos + 1u - p.window_size) : 0u;
-    uint p_end = q_pos + 1u;
+    uint p_end = (p.tree_mode != 0u) ? (p.pos_offset + p.B) : (q_pos + 1u);
+    uint t_mask = (p.tree_mode != 0u && b < 16u) ? p.tree_masks[b] : 0xFFFFu;
     uint total_len = p_end - p_start;
 
     uint chunk = (total_len + p.num_splits - 1u) / p.num_splits;
@@ -366,6 +400,13 @@ kernel void flash_decode_splitk(
 
             if (active_q) {
                 for (uint t = 0u; t < tile_cnt; ++t) {
+                    if (p.tree_mode != 0u) {
+                        uint pos_t = kp + t;
+                        if (pos_t >= p.pos_offset) {
+                            uint j = pos_t - p.pos_offset;
+                            if (j >= 16u || ((t_mask >> j) & 1u) == 0u) continue;
+                        }
+                    }
                     float dot = simd_sum(q0 * sm_k[t][lane] + q1 * sm_k[t][lane + 32u]);
                     float m_new = max(m_i, dot);
                     float alpha = (m_i > -INFINITY) ? metal::precise::exp(m_i - m_new) : 0.0f;
@@ -386,6 +427,50 @@ kernel void flash_decode_splitk(
             partial_o[idx * 64ull + lane + 32u] = o1 * inv_l;
             if (lane == 0u) {
                 partial_ml[idx] = float2(m_i, l_i);
+            }
+        }
+    }
+}
+
+kernel void kv_compact_tree_path(
+    device const KvCompactLayerDesc* layers [[buffer(0)]],
+    constant KvCompactParams& p             [[buffer(1)]],
+    uint2 tgid                              [[threadgroup_position_in_grid]],
+    uint tid                                [[thread_index_in_threadgroup]]
+) {
+    uint kh = tgid.x;
+    uint l  = tgid.y;
+    if (kh >= p.HK || l >= p.num_layers || tid >= 32u) return;
+    KvCompactLayerDesc ld = layers[l];
+    device uchar* k_cache = (device uchar*)ld.k_addr;
+    device uchar* v_cache = (device uchar*)ld.v_addr;
+    device half2* k_scales = (device half2*)ld.k_scales_addr;
+    device half2* v_scales = (device half2*)ld.v_scales_addr;
+    for (uint i = 1u; i < p.n_keep; ++i) {
+        uint src_node = p.path[i];
+        if (src_node == i) continue;
+        uint src_pos = p.pos_before + src_node;
+        uint dst_pos = p.pos_before + i;
+        uint src_slot = (ld.is_sliding != 0u) ? (src_pos % ld.kv_capacity) : src_pos;
+        uint dst_slot = (ld.is_sliding != 0u) ? (dst_pos % ld.kv_capacity) : dst_pos;
+        uint64_t hs_src = (uint64_t)kh * (uint64_t)ld.kv_capacity + (uint64_t)src_slot;
+        uint64_t hs_dst = (uint64_t)kh * (uint64_t)ld.kv_capacity + (uint64_t)dst_slot;
+        if (p.kv_mode == KV_MODE_BF16) {
+            device uint32_t* kp = (device uint32_t*)k_cache;
+            device uint32_t* vp = (device uint32_t*)v_cache;
+            kp[hs_dst * 32ull + tid] = kp[hs_src * 32ull + tid];
+            vp[hs_dst * 32ull + tid] = vp[hs_src * 32ull + tid];
+        } else if (p.kv_mode == KV_MODE_FP8) {
+            device uint16_t* kp = (device uint16_t*)k_cache;
+            device uint16_t* vp = (device uint16_t*)v_cache;
+            kp[hs_dst * 32ull + tid] = kp[hs_src * 32ull + tid];
+            vp[hs_dst * 32ull + tid] = vp[hs_src * 32ull + tid];
+        } else {
+            k_cache[hs_dst * 32ull + tid] = k_cache[hs_src * 32ull + tid];
+            v_cache[hs_dst * 32ull + tid] = v_cache[hs_src * 32ull + tid];
+            if (tid == 0u) {
+                k_scales[hs_dst] = k_scales[hs_src];
+                v_scales[hs_dst] = v_scales[hs_src];
             }
         }
     }

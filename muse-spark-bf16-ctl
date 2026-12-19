@@ -303,7 +303,7 @@ cmd_start() {
         DEFAULT_PEER_MODEL_DIR="$2"
         shift 2
         ;;
-      --ctx|--max-ctx|--chunk|--prefill-chunk|--layers|--threads|--tier1-gib|--conveyor-slots|--safety-gib|--spec|--draft-k|--lookahead-topk|--adaptive-slot-thresh|--adaptive-cum-thresh)
+      --ctx|--max-ctx|--chunk|--prefill-chunk|--layers|--threads|--tier1-gib|--conveyor-slots|--safety-gib|--spec|--draft-k|--lookahead-topk|--adaptive-slot-thresh|--adaptive-cum-thresh|--tree-nodes|--tree-thresh)
         rank0_extra+=("$1" "$2")
         rank1_extra+=("$1" "$2")
         shift 2
@@ -332,7 +332,7 @@ cmd_start() {
         DEFAULT_PEER_DRAFT_DIR="$2"
         shift 2
         ;;
-      --no-prewarm|--zero-copy-swap|--lfu-admission|--prio-io|--overlap-moe|--grouped-moe-verify|--zip12|--zip11|--zip10|--zip12-dense|--offload-embed|--raw-conveyor|--fast-rdma|--adaptive-k|--bayes-pruner|--draft-q4)
+      --no-prewarm|--zero-copy-swap|--lfu-admission|--prio-io|--overlap-moe|--grouped-moe-verify|--zip12|--zip11|--zip10|--zip12-dense|--offload-embed|--raw-conveyor|--fast-rdma|--adaptive-k|--bayes-pruner|--draft-q4|--spec-tree|--prompt-lookup)
         rank0_extra+=("$1")
         rank1_extra+=("$1")
         shift

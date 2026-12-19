@@ -104,6 +104,8 @@ pub const QkNormRopeParams = extern struct {
     eps: f32 = constants.RMS_NORM_EPS,
     query_scale: f32 = constants.QK_SCALE_FACTOR,
     log2_base: f32 = @as(f32, @floatCast(@log2(@as(f64, constants.ROPE_THETA)))),
+    tree_mode: u32 = 0,
+    tree_depths: [16]u32 = @splat(0),
 };
 
 pub const FlashDecodeParams = extern struct {
@@ -121,6 +123,28 @@ pub const FlashDecodeParams = extern struct {
     gate_col_offset: u32,
     attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(constants.HEAD_DIM))),
     rms_eps: f32 = constants.RMS_NORM_EPS,
+    tree_mode: u32 = 0,
+    tree_depths: [16]u32 = @splat(0),
+    tree_masks: [16]u32 = @splat(0),
+};
+
+pub const KvCompactLayerDesc = extern struct {
+    k_addr: u64 = 0,
+    v_addr: u64 = 0,
+    k_scales_addr: u64 = 0,
+    v_scales_addr: u64 = 0,
+    kv_capacity: u32 = 0,
+    is_sliding: u32 = 0,
+};
+
+pub const KvCompactParams = extern struct {
+    HK: u32,
+    num_layers: u32,
+    pos_before: u32,
+    kv_mode: u32,
+    n_keep: u32,
+    _pad: u32 = 0,
+    path: [16]u32 = @splat(0),
 };
 
 pub const FlashPrefillParams = extern struct {
@@ -302,6 +326,7 @@ pub const KernelSet = struct {
     flash_decode_reduce_gate: metal.Pipeline,
     flash_prefill_gqa_gate: metal.Pipeline,
     flash_prefill_gqa_gate_v2: metal.Pipeline,
+    kv_compact_tree_path: metal.Pipeline,
 
     // Paged Attention
     qk_norm_rope_kv_store_paged: metal.Pipeline,
@@ -396,6 +421,8 @@ pub const KernelSet = struct {
         errdefer flash_prefill_gqa_gate.deinit();
         const flash_prefill_gqa_gate_v2 = try ctx.pipeline("flash_prefill_gqa_gate_v2");
         errdefer flash_prefill_gqa_gate_v2.deinit();
+        const kv_compact_tree_path = try ctx.pipeline("kv_compact_tree_path");
+        errdefer kv_compact_tree_path.deinit();
 
         const qk_norm_rope_kv_store_paged = try ctx.pipeline("qk_norm_rope_kv_store_paged");
         errdefer qk_norm_rope_kv_store_paged.deinit();
@@ -504,6 +531,7 @@ pub const KernelSet = struct {
             .flash_decode_reduce_gate = flash_decode_reduce_gate,
             .flash_prefill_gqa_gate = flash_prefill_gqa_gate,
             .flash_prefill_gqa_gate_v2 = flash_prefill_gqa_gate_v2,
+            .kv_compact_tree_path = kv_compact_tree_path,
             .qk_norm_rope_kv_store_paged = qk_norm_rope_kv_store_paged,
             .flash_decode_gqa_gate_paged = flash_decode_gqa_gate_paged,
             .flash_decode_splitk_paged = flash_decode_splitk_paged,
@@ -569,6 +597,7 @@ pub const KernelSet = struct {
         self.flash_decode_reduce_gate.deinit();
         self.flash_prefill_gqa_gate.deinit();
         self.flash_prefill_gqa_gate_v2.deinit();
+        self.kv_compact_tree_path.deinit();
         self.qk_norm_rope_kv_store_paged.deinit();
         self.flash_decode_gqa_gate_paged.deinit();
         self.flash_decode_splitk_paged.deinit();
@@ -799,7 +828,7 @@ pub const KernelSet = struct {
         if (M >= 16) {
             ctx.setPipeline(self.gemm_zip12_nax);
             ctx.setArgTable(at);
-            ctx.dispatchTg((N + 63) / 64, (M + 31) / 32, 1, self.nax_simd_width * 4, 1, 1);
+            ctx.dispatchTg((N + 63) / 64, (M + 63) / 64, 1, self.nax_simd_width * 4, 1, 1);
         } else {
             ctx.setPipeline(self.gemv_zip12);
             ctx.setArgTable(at);
@@ -834,7 +863,7 @@ pub const KernelSet = struct {
         if (M >= 16) {
             ctx.setPipeline(self.gemm_zip12_to_f32_nax);
             ctx.setArgTable(at);
-            ctx.dispatchTg((N + 63) / 64, (M + 31) / 32, 1, self.nax_simd_width * 4, 1, 1);
+            ctx.dispatchTg((N + 63) / 64, (M + 63) / 64, 1, self.nax_simd_width * 4, 1, 1);
         } else {
             ctx.setPipeline(self.gemv_zip12_to_f32);
             ctx.setArgTable(at);
@@ -995,6 +1024,20 @@ pub const KernelSet = struct {
             ctx.setArgTable(at2);
             ctx.dispatchTg((params.B * params.HQ + 7) / 8, 1, 1, 256, 1, 1);
         }
+    }
+
+    pub fn dispatchKvCompactTreePath(
+        self: *const KernelSet,
+        ctx: *metal.Context,
+        layers: []const KvCompactLayerDesc,
+        params: KvCompactParams,
+    ) void {
+        const at = self.curAt();
+        at.setAddr(0, ctx.pushConstantsBytes(std.mem.sliceAsBytes(layers)));
+        at.setAddr(1, ctx.pushConstants(KvCompactParams, &params));
+        ctx.setPipeline(self.kv_compact_tree_path);
+        ctx.setArgTable(at);
+        ctx.dispatchTg(params.HK, params.num_layers, 1, 32, 1, 1);
     }
 
     pub fn dispatchFlashPrefillGqaGate(
@@ -2065,6 +2108,271 @@ test "prefill vs decode kernel mathematical parity" {
         if (max_diff > 0.1) {
             std.debug.print("moe_ep_prefill vs moe_ep_decode max_diff={d}\n", .{max_diff});
             return error.MoePrefillMismatch;
+        }
+    }
+
+    // 6. Bit-exact Tree Attention + Multi-Layer KV Compaction vs Linear AR (0.0 diff!)
+    {
+        const HQ: u32 = 64;
+        const HK: u32 = 8;
+        const D: u32 = 64;
+        const QKVG: u32 = 2 * (HQ + HK) * D;
+        const CAP: u32 = 64;
+        const PREFIX: u32 = 10;
+
+        // Allocate 2 independent KV caches (tree vs linear reference) across 2 layers (SWA + Full)
+        const kv_bytes = HK * CAP * D * 2;
+        const bK_tree0 = try ctx.allocBuf(kv_bytes);
+        defer ctx.freeBuf(bK_tree0);
+        const bV_tree0 = try ctx.allocBuf(kv_bytes);
+        defer ctx.freeBuf(bV_tree0);
+        const bK_tree1 = try ctx.allocBuf(kv_bytes);
+        defer ctx.freeBuf(bK_tree1);
+        const bV_tree1 = try ctx.allocBuf(kv_bytes);
+        defer ctx.freeBuf(bV_tree1);
+        const bK_ref0 = try ctx.allocBuf(kv_bytes);
+        defer ctx.freeBuf(bK_ref0);
+        const bV_ref0 = try ctx.allocBuf(kv_bytes);
+        defer ctx.freeBuf(bV_ref0);
+        const bK_ref1 = try ctx.allocBuf(kv_bytes);
+        defer ctx.freeBuf(bK_ref1);
+        const bV_ref1 = try ctx.allocBuf(kv_bytes);
+        defer ctx.freeBuf(bV_ref1);
+
+        const bQkvgTree = try ctx.allocBuf(5 * QKVG * 2);
+        defer ctx.freeBuf(bQkvgTree);
+        const bQkvgRef = try ctx.allocBuf(3 * QKVG * 2);
+        defer ctx.freeBuf(bQkvgRef);
+        const bQkvgNext = try ctx.allocBuf(1 * QKVG * 2);
+        defer ctx.freeBuf(bQkvgNext);
+        const bQ = try ctx.allocBuf(5 * HQ * D * 2);
+        defer ctx.freeBuf(bQ);
+        const bOutTree = try ctx.allocBuf(5 * HQ * D * 2);
+        defer ctx.freeBuf(bOutTree);
+        const bOutRef = try ctx.allocBuf(3 * HQ * D * 2);
+        defer ctx.freeBuf(bOutRef);
+        const bOutNextTree = try ctx.allocBuf(1 * HQ * D * 2);
+        defer ctx.freeBuf(bOutNextTree);
+        const bOutNextRef = try ctx.allocBuf(1 * HQ * D * 2);
+        defer ctx.freeBuf(bOutNextRef);
+        try ctx.commitResidency();
+
+        // Populate identical random prefix KV for both layers
+        for (bK_tree0.slice(u16), bK_ref0.slice(u16), 0..) |*a, *b, i| {
+            const v = f32ToBf16(@sin(@as(f32, @floatFromInt(i % 97)) * 0.13));
+            a.* = v;
+            b.* = v;
+        }
+        for (bV_tree0.slice(u16), bV_ref0.slice(u16), 0..) |*a, *b, i| {
+            const v = f32ToBf16(@cos(@as(f32, @floatFromInt(i % 89)) * 0.11));
+            a.* = v;
+            b.* = v;
+        }
+        for (bK_tree1.slice(u16), bK_ref1.slice(u16), 0..) |*a, *b, i| {
+            const v = f32ToBf16(@sin(@as(f32, @floatFromInt(i % 73)) * 0.17));
+            a.* = v;
+            b.* = v;
+        }
+        for (bV_tree1.slice(u16), bV_ref1.slice(u16), 0..) |*a, *b, i| {
+            const v = f32ToBf16(@cos(@as(f32, @floatFromInt(i % 61)) * 0.19));
+            a.* = v;
+            b.* = v;
+        }
+
+        // Tree has 5 nodes: 0 -> 1 -> 2, and side branch 0 -> 3 -> 4!
+        const qt = bQkvgTree.slice(u16);
+        for (qt, 0..) |*v, i| v.* = f32ToBf16(@sin(@as(f32, @floatFromInt(i % 131)) * 0.07));
+        // Reference linear sequence is [node 0, node 3, node 4]
+        const qr = bQkvgRef.slice(u16);
+        @memcpy(qr[0..QKVG], qt[0..QKVG]);
+        @memcpy(qr[QKVG .. 2 * QKVG], qt[3 * QKVG .. 4 * QKVG]);
+        @memcpy(qr[2 * QKVG .. 3 * QKVG], qt[4 * QKVG .. 5 * QKVG]);
+        for (bQkvgNext.slice(u16), 0..) |*v, i| v.* = f32ToBf16(@cos(@as(f32, @floatFromInt(i % 113)) * 0.09));
+
+        var depths: [16]u32 = @splat(0);
+        depths[0] = 0;
+        depths[1] = 1;
+        depths[2] = 2;
+        depths[3] = 1;
+        depths[4] = 2;
+        var masks: [16]u32 = @splat(0);
+        masks[0] = 0b00001;
+        masks[1] = 0b00011;
+        masks[2] = 0b00111;
+        masks[3] = 0b01001;
+        masks[4] = 0b11001;
+        var path: [16]u32 = @splat(0);
+        path[0] = 0;
+        path[1] = 3;
+        path[2] = 4;
+
+        // Run Tree on both layer 0 (SWA+RoPE) and layer 1 (Full+NoPE), then compact BOTH layers in 1 dispatch!
+        const gate_off = (HQ + 2 * HK) * D;
+        for (0..2) |li| {
+            const is_sl: u32 = if (li == 0) 1 else 0;
+            const k_t = if (li == 0) bK_tree0.gpuAddr() else bK_tree1.gpuAddr();
+            const v_t = if (li == 0) bV_tree0.gpuAddr() else bV_tree1.gpuAddr();
+            const k_r = if (li == 0) bK_ref0.gpuAddr() else bK_ref1.gpuAddr();
+            const v_r = if (li == 0) bV_ref0.gpuAddr() else bV_ref1.gpuAddr();
+
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+            ks.rotateArgTable();
+            ks.dispatchQkNormRopeKvStore(&ctx, bQkvgTree.gpuAddr(), bQ.gpuAddr(), k_t, v_t, 0, 0, .{
+                .B = 5,
+                .HQ = HQ,
+                .HK = HK,
+                .pos_offset = PREFIX,
+                .kv_capacity = CAP,
+                .use_rope = is_sl,
+                .is_sliding = is_sl,
+                .kv_mode = 0,
+                .tree_mode = 1,
+                .tree_depths = depths,
+            });
+            ctx.barrier();
+            ks.rotateArgTable();
+            ks.dispatchFlashDecodeGqaGate(&ctx, bQ.gpuAddr(), k_t, v_t, 0, 0, bQkvgTree.gpuAddr(), bOutTree.gpuAddr(), 0, 0, .{
+                .B = 5,
+                .HQ = HQ,
+                .HK = HK,
+                .pos_offset = PREFIX,
+                .kv_capacity = CAP,
+                .is_sliding = is_sl,
+                .kv_mode = 0,
+                .gate_row_stride = QKVG,
+                .gate_col_offset = gate_off,
+                .tree_mode = 1,
+                .tree_depths = depths,
+                .tree_masks = masks,
+            });
+            ctx.encEnd();
+            try ctx.submitAndWaitFast();
+
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+            ks.rotateArgTable();
+            ks.dispatchQkNormRopeKvStore(&ctx, bQkvgRef.gpuAddr(), bQ.gpuAddr(), k_r, v_r, 0, 0, .{
+                .B = 3,
+                .HQ = HQ,
+                .HK = HK,
+                .pos_offset = PREFIX,
+                .kv_capacity = CAP,
+                .use_rope = is_sl,
+                .is_sliding = is_sl,
+                .kv_mode = 0,
+            });
+            ctx.barrier();
+            ks.rotateArgTable();
+            ks.dispatchFlashDecodeGqaGate(&ctx, bQ.gpuAddr(), k_r, v_r, 0, 0, bQkvgRef.gpuAddr(), bOutRef.gpuAddr(), 0, 0, .{
+                .B = 3,
+                .HQ = HQ,
+                .HK = HK,
+                .pos_offset = PREFIX,
+                .kv_capacity = CAP,
+                .is_sliding = is_sl,
+                .kv_mode = 0,
+                .gate_row_stride = QKVG,
+                .gate_col_offset = gate_off,
+            });
+            ctx.encEnd();
+            try ctx.submitAndWaitFast();
+
+            // Check BIT-FOR-BIT equality of node 0, node 3, node 4 vs ref[0, 1, 2]!
+            const ot = bOutTree.slice(u16);
+            const orf = bOutRef.slice(u16);
+            const row_elems = HQ * D;
+            try std.testing.expectEqualSlices(u16, orf[0..row_elems], ot[0..row_elems]);
+            try std.testing.expectEqualSlices(u16, orf[row_elems .. 2 * row_elems], ot[3 * row_elems .. 4 * row_elems]);
+            try std.testing.expectEqualSlices(u16, orf[2 * row_elems .. 3 * row_elems], ot[4 * row_elems .. 5 * row_elems]);
+        }
+
+        // Compact BOTH layers in a single multi-layer dispatch
+        const descs = [2]KvCompactLayerDesc{
+            .{ .k_addr = bK_tree0.gpuAddr(), .v_addr = bV_tree0.gpuAddr(), .kv_capacity = CAP, .is_sliding = 1 },
+            .{ .k_addr = bK_tree1.gpuAddr(), .v_addr = bV_tree1.gpuAddr(), .kv_capacity = CAP, .is_sliding = 0 },
+        };
+        try ctx.cmdBegin();
+        try ctx.encBegin();
+        ks.rotateArgTable();
+        ks.dispatchKvCompactTreePath(&ctx, &descs, .{
+            .HK = HK,
+            .num_layers = 2,
+            .pos_before = PREFIX,
+            .kv_mode = 0,
+            .n_keep = 3,
+            .path = path,
+        });
+        ctx.encEnd();
+        try ctx.submitAndWaitFast();
+
+        // Now decode next token at PREFIX + 3 on BOTH layers and assert BIT-FOR-BIT equality!
+        for (0..2) |li| {
+            const is_sl: u32 = if (li == 0) 1 else 0;
+            const k_t = if (li == 0) bK_tree0.gpuAddr() else bK_tree1.gpuAddr();
+            const v_t = if (li == 0) bV_tree0.gpuAddr() else bV_tree1.gpuAddr();
+            const k_r = if (li == 0) bK_ref0.gpuAddr() else bK_ref1.gpuAddr();
+            const v_r = if (li == 0) bV_ref0.gpuAddr() else bV_ref1.gpuAddr();
+
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+            ks.rotateArgTable();
+            ks.dispatchQkNormRopeKvStore(&ctx, bQkvgNext.gpuAddr(), bQ.gpuAddr(), k_t, v_t, 0, 0, .{
+                .B = 1,
+                .HQ = HQ,
+                .HK = HK,
+                .pos_offset = PREFIX + 3,
+                .kv_capacity = CAP,
+                .use_rope = is_sl,
+                .is_sliding = is_sl,
+                .kv_mode = 0,
+            });
+            ctx.barrier();
+            ks.rotateArgTable();
+            ks.dispatchFlashDecodeGqaGate(&ctx, bQ.gpuAddr(), k_t, v_t, 0, 0, bQkvgNext.gpuAddr(), bOutNextTree.gpuAddr(), 0, 0, .{
+                .B = 1,
+                .HQ = HQ,
+                .HK = HK,
+                .pos_offset = PREFIX + 3,
+                .kv_capacity = CAP,
+                .is_sliding = is_sl,
+                .kv_mode = 0,
+                .gate_row_stride = QKVG,
+                .gate_col_offset = gate_off,
+            });
+            ctx.encEnd();
+            try ctx.submitAndWaitFast();
+
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+            ks.rotateArgTable();
+            ks.dispatchQkNormRopeKvStore(&ctx, bQkvgNext.gpuAddr(), bQ.gpuAddr(), k_r, v_r, 0, 0, .{
+                .B = 1,
+                .HQ = HQ,
+                .HK = HK,
+                .pos_offset = PREFIX + 3,
+                .kv_capacity = CAP,
+                .use_rope = is_sl,
+                .is_sliding = is_sl,
+                .kv_mode = 0,
+            });
+            ctx.barrier();
+            ks.rotateArgTable();
+            ks.dispatchFlashDecodeGqaGate(&ctx, bQ.gpuAddr(), k_r, v_r, 0, 0, bQkvgNext.gpuAddr(), bOutNextRef.gpuAddr(), 0, 0, .{
+                .B = 1,
+                .HQ = HQ,
+                .HK = HK,
+                .pos_offset = PREFIX + 3,
+                .kv_capacity = CAP,
+                .is_sliding = is_sl,
+                .kv_mode = 0,
+                .gate_row_stride = QKVG,
+                .gate_col_offset = gate_off,
+            });
+            ctx.encEnd();
+            try ctx.submitAndWaitFast();
+
+            try std.testing.expectEqualSlices(u16, bOutNextRef.slice(u16), bOutNextTree.slice(u16));
         }
     }
 }

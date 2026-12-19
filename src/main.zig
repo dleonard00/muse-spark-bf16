@@ -535,6 +535,214 @@ fn runHwBench(allocator: Allocator, argv: []const [*:0]const u8) !void {
     }
 }
 
+fn runKernelBench(allocator: Allocator, argv: []const [*:0]const u8) !void {
+    _ = argv;
+    const mlib = try defaultMetallibPath(allocator);
+    defer allocator.free(mlib);
+
+    metal.setQosInteractive();
+    var ctx = try metal.Context.init(mlib);
+    defer ctx.deinit();
+    var ks = try kernels.KernelSet.init(&ctx);
+    defer ks.deinit();
+
+    printOut("=== muse-spark-bf16 kernel-bench ===\n", .{});
+
+    // 1. Dense qkvg_proj: [M, 8192] x [17408, 8192]^T (BF16 vs Zip12)
+    {
+        const N: u32 = 17408;
+        const K: u32 = 8192;
+        const M_max: u32 = 512;
+        const x_buf = try ctx.allocBuf(M_max * K * 2);
+        defer ctx.freeBuf(x_buf);
+        const y_buf = try ctx.allocBuf(M_max * N * 2);
+        defer ctx.freeBuf(y_buf);
+        const w_bf16 = try ctx.allocBuf(N * K * 2);
+        defer ctx.freeBuf(w_bf16);
+        const zlay = bf16_zip12.matrixLayout(N, K);
+        const w_zip12 = try ctx.allocBuf(zlay.total_bytes);
+        defer ctx.freeBuf(w_zip12);
+        try ctx.commitResidency();
+        try ctx.firstTouchStriped(x_buf, 0x3F803F803F803F80);
+        try ctx.firstTouchStriped(w_bf16, 0x3C003C003C003C00);
+        // Compress realistic BF16 weights into Zip12
+        const w_u16 = w_bf16.slice(u16);
+        for (0..w_u16.len) |idx| w_u16[idx] = @intCast(0x3B80 + (idx % 7) * 0x80 + (idx & 0x7F));
+        _ = try bf16_zip12.compressMatrix(w_u16, N, K, w_zip12.slice(u8));
+
+        const bf16_gb: f64 = @as(f64, @floatFromInt(@as(u64, N) * @as(u64, K) * 2)) / 1e9;
+        const z12_gb: f64 = @as(f64, @floatFromInt(@as(u64, N) * @as(u64, K) * 3 / 2)) / 1e9;
+
+        for ([_]u32{ 1, 4, 6, 8, 12, 16, 64, 512 }) |M| {
+            var best_bf16_us: f64 = 1e18;
+            var best_z12_us: f64 = 1e18;
+            var best_z12_wall_us: f64 = 1e18;
+            for (0..8) |it| {
+                ks.rotateArgTable();
+                try ctx.cmdBegin();
+                try ctx.encBegin();
+                ks.dispatchLinearBf16(&ctx, x_buf.gpuAddr(), w_bf16.gpuAddr(), y_buf.gpuAddr(), M, N, K);
+                ctx.encEnd();
+                const t = try ctx.submitAndWait();
+                if (it >= 2) {
+                    const us = @as(f64, @floatFromInt(if (t.gpu_end_ns > t.gpu_start_ns) t.gpu_end_ns - t.gpu_start_ns else t.wall_ns)) / 1e3;
+                    if (us < best_bf16_us) best_bf16_us = us;
+                }
+            }
+            for (0..8) |it| {
+                ks.rotateArgTable();
+                try ctx.cmdBegin();
+                try ctx.encBegin();
+                ks.dispatchLinearZip12(&ctx, x_buf.gpuAddr(), w_zip12.gpuAddr(), y_buf.gpuAddr(), M, N, K);
+                ctx.encEnd();
+                const t = try ctx.submitAndWait();
+                if (it >= 2) {
+                    const us = @as(f64, @floatFromInt(if (t.gpu_end_ns > t.gpu_start_ns) t.gpu_end_ns - t.gpu_start_ns else t.wall_ns)) / 1e3;
+                    if (us < best_z12_us) best_z12_us = us;
+                }
+            }
+            for (0..8) |it| {
+                const tw0 = nowNs();
+                ks.rotateArgTable();
+                try ctx.cmdBegin();
+                try ctx.encBegin();
+                ks.dispatchLinearZip12(&ctx, x_buf.gpuAddr(), w_zip12.gpuAddr(), y_buf.gpuAddr(), M, N, K);
+                ctx.encEnd();
+                try ctx.submitAndWaitFast();
+                const w_us = @as(f64, @floatFromInt(nowNs() - tw0)) / 1e3;
+                if (it >= 2 and w_us < best_z12_wall_us) best_z12_wall_us = w_us;
+            }
+            printOut("qkvg [M={d:3}, N=17408, K=8192]: BF16={d:6.1}us ({d:5.1} GB/s) | Zip12_gpu={d:6.1}us ({d:5.1} GB/s) wall={d:6.1}us | x62L={d:5.2}ms\n", .{
+                M, best_bf16_us, bf16_gb / (best_bf16_us * 1e-6), best_z12_us, z12_gb / (best_z12_us * 1e-6), best_z12_wall_us, best_z12_wall_us * 62.0 / 1000.0,
+            });
+        }
+    }
+
+    // 2. Router GEMV F32: [B, 8192] x [256, 8192]^T F32
+    {
+        const E: u32 = 256;
+        const K: u32 = 8192;
+        const x_buf = try ctx.allocBuf(16 * K * 2);
+        defer ctx.freeBuf(x_buf);
+        const w_buf = try ctx.allocBuf(E * K * 4);
+        defer ctx.freeBuf(w_buf);
+        const y_buf = try ctx.allocBuf(16 * E * 4);
+        defer ctx.freeBuf(y_buf);
+        try ctx.commitResidency();
+        try ctx.firstTouchStriped(w_buf, 0x3F0000003F000000);
+        for ([_]u32{ 1, 6, 8, 12, 16 }) |B| {
+            var best_us: f64 = 1e18;
+            for (0..10) |it| {
+                ks.rotateArgTable();
+                try ctx.cmdBegin();
+                try ctx.encBegin();
+                ks.dispatchRouterGemvF32(&ctx, x_buf.gpuAddr(), w_buf.gpuAddr(), y_buf.gpuAddr(), B, E, K);
+                ctx.encEnd();
+                const t = try ctx.submitAndWait();
+                if (it >= 3) {
+                    const us = @as(f64, @floatFromInt(if (t.gpu_end_ns > t.gpu_start_ns) t.gpu_end_ns - t.gpu_start_ns else t.wall_ns)) / 1e3;
+                    if (us < best_us) best_us = us;
+                }
+            }
+            printOut("router [B={d:2}, E=256, K=8192 F32]: {d:6.1}us | x124(l+la)={d:5.2}ms\n", .{ B, best_us, best_us * 124.0 / 1000.0 });
+        }
+    }
+
+    // 3. MoE Verify Zip11: 14 active experts (69 MiB each = 966 MiB)
+    {
+        const n_act: u32 = 14;
+        const MH: u32 = 4096;
+        const MI: u32 = 4096;
+        const x_buf = try ctx.allocBuf(16 * MH * 2);
+        defer ctx.freeBuf(x_buf);
+        const mid_buf = try ctx.allocBuf(16 * 8 * MI * 2);
+        defer ctx.freeBuf(mid_buf);
+        const out_buf = try ctx.allocBuf(16 * 8 * MH * 2);
+        defer ctx.freeBuf(out_buf);
+        const offs_buf = try ctx.allocBuf(513 * 4);
+        defer ctx.freeBuf(offs_buf);
+        const rts_buf = try ctx.allocBuf(16 * 8 * 4);
+        defer ctx.freeBuf(rts_buf);
+        const act_buf = try ctx.allocBuf(256 * 4);
+        defer ctx.freeBuf(act_buf);
+        const ptrs_buf = try ctx.allocBuf(256 * @sizeOf(kernels.ExpertAddrEntry));
+        defer ctx.freeBuf(ptrs_buf);
+        const exp_pool = try ctx.allocBuf(@as(usize, n_act) * bf16_zip11.ZIP11_EXPERT_BYTES);
+        defer ctx.freeBuf(exp_pool);
+        try ctx.commitResidency();
+
+        // Populate 14 valid Zip11 experts (fast: compress 1 stripe and copy!)
+        const raw_s = try allocator.alloc(u16, bf16_zip11.STRIPE_ELEMS);
+        defer allocator.free(raw_s);
+        for (0..raw_s.len) |idx| raw_s[idx] = @intCast(0x3B80 + (idx % 7) * 0x80 + (idx & 0x7F));
+        const one_stripe = try std.heap.c_allocator.alignedAlloc(u8, .@"64", bf16_zip11.ZIP11_STRIPE_BYTES);
+        defer std.heap.c_allocator.free(one_stripe);
+        _ = try bf16_zip11.compressFullStripe(raw_s, one_stripe);
+        const pool_b = exp_pool.slice(u8);
+        for (0..n_act * bf16_zip11.ZIP11_TOTAL_STRIPES) |si| {
+            @memcpy(pool_b[si * bf16_zip11.ZIP11_STRIPE_BYTES .. (si + 1) * bf16_zip11.ZIP11_STRIPE_BYTES], one_stripe);
+        }
+
+        const ptrs = ptrs_buf.slice(kernels.ExpertAddrEntry);
+        @memset(ptrs, .{ .gate_up_addr = 0, .down_addr = 0 });
+        const acts = act_buf.slice(u32);
+        for (0..n_act) |ei| {
+            acts[ei] = @intCast(ei);
+            const base = exp_pool.gpuAddr() + @as(u64, ei) * bf16_zip11.ZIP11_EXPERT_BYTES;
+            ptrs[ei] = .{ .gate_up_addr = base, .down_addr = base + bf16_zip11.ZIP11_GATE_UP_BYTES };
+        }
+
+        const gb_total: f64 = @as(f64, @floatFromInt(@as(u64, n_act) * bf16_zip11.ZIP11_EXPERT_BYTES)) / 1e9;
+        for ([_]u32{ 1, 2, 4, 6, 8 }) |cnt_per_exp| {
+            const offs = offs_buf.slice(u32);
+            const rts = rts_buf.slice(u32);
+            @memset(offs, 0);
+            var cur: u32 = 0;
+            for (0..256) |ei| {
+                offs[ei] = cur;
+                if (ei < n_act) {
+                    for (0..cnt_per_exp) |c| {
+                        rts[cur] = (cur % (16 * 8));
+                        _ = c;
+                        cur += 1;
+                    }
+                }
+            }
+            offs[256] = cur;
+            var best_gu: f64 = 1e18;
+            var best_dn: f64 = 1e18;
+            for (0..6) |it| {
+                ks.rotateArgTable();
+                try ctx.cmdBegin();
+                try ctx.encBegin();
+                ks.dispatchMoeEpVerifyGateUpSwigluZip11(&ctx, x_buf.gpuAddr(), offs_buf.gpuAddr(), rts_buf.gpuAddr(), act_buf.gpuAddr(), ptrs_buf.gpuAddr(), mid_buf.gpuAddr(), .{ .M = 16, .N = MI, .K = MH, .num_active = n_act });
+                ctx.encEnd();
+                const t = try ctx.submitAndWait();
+                if (it >= 2) {
+                    const us = @as(f64, @floatFromInt(if (t.gpu_end_ns > t.gpu_start_ns) t.gpu_end_ns - t.gpu_start_ns else t.wall_ns)) / 1e3;
+                    if (us < best_gu) best_gu = us;
+                }
+            }
+            for (0..6) |it| {
+                ks.rotateArgTable();
+                try ctx.cmdBegin();
+                try ctx.encBegin();
+                ks.dispatchMoeEpVerifyDownZip11(&ctx, mid_buf.gpuAddr(), offs_buf.gpuAddr(), rts_buf.gpuAddr(), act_buf.gpuAddr(), ptrs_buf.gpuAddr(), out_buf.gpuAddr(), .{ .M = 16, .N = MH, .K = MI, .num_active = n_act });
+                ctx.encEnd();
+                const t = try ctx.submitAndWait();
+                if (it >= 2) {
+                    const us = @as(f64, @floatFromInt(if (t.gpu_end_ns > t.gpu_start_ns) t.gpu_end_ns - t.gpu_start_ns else t.wall_ns)) / 1e3;
+                    if (us < best_dn) best_dn = us;
+                }
+            }
+            const tot = best_gu + best_dn;
+            printOut("moe_verify_zip11 [14 exp x cnt={d}]: gu={d:6.1}us dn={d:6.1}us tot={d:6.1}us ({d:5.1} GB/s) | x62L={d:5.2}ms\n", .{
+                cnt_per_exp, best_gu, best_dn, tot, gb_total / (tot * 1e-6), tot * 62.0 / 1000.0,
+            });
+        }
+    }
+}
+
 // ============================================================================
 // M2A File & Arg Helpers
 // ============================================================================
@@ -616,6 +824,10 @@ const CommonCliArgs = struct {
     bayes_pruner: bool = false,
     adaptive_slot_thresh: f64 = 0.25,
     adaptive_cum_thresh: f64 = 0.08,
+    spec_tree: bool = false,
+    tree_max_nodes: usize = 8,
+    tree_cum_thresh: f64 = 0.18,
+    prompt_lookup: bool = false,
     fast_rdma: bool = false,
     lookahead_topk: usize = 3,
     expert_profile_path: ?[]const u8 = null,
@@ -665,6 +877,10 @@ const CommonCliArgs = struct {
             .bayes_pruner = self.bayes_pruner,
             .adaptive_slot_thresh = self.adaptive_slot_thresh,
             .adaptive_cum_thresh = self.adaptive_cum_thresh,
+            .spec_tree = self.spec_tree,
+            .tree_max_nodes = self.tree_max_nodes,
+            .tree_cum_thresh = self.tree_cum_thresh,
+            .prompt_lookup = self.prompt_lookup,
             .fast_rdma = self.fast_rdma,
             .lookahead_topk = self.lookahead_topk,
             .expert_profile_path = self.expert_profile_path,
@@ -815,6 +1031,20 @@ const CommonCliArgs = struct {
         } else if (std.mem.eql(u8, a, "--adaptive-cum-thresh") and i.* + 1 < argv.len) {
             i.* += 1;
             self.adaptive_cum_thresh = try std.fmt.parseFloat(f64, std.mem.span(argv[i.*]));
+            return true;
+        } else if (std.mem.eql(u8, a, "--spec-tree")) {
+            self.spec_tree = true;
+            return true;
+        } else if (std.mem.eql(u8, a, "--tree-nodes") and i.* + 1 < argv.len) {
+            i.* += 1;
+            self.tree_max_nodes = try std.fmt.parseInt(usize, std.mem.span(argv[i.*]), 10);
+            return true;
+        } else if (std.mem.eql(u8, a, "--tree-thresh") and i.* + 1 < argv.len) {
+            i.* += 1;
+            self.tree_cum_thresh = try std.fmt.parseFloat(f64, std.mem.span(argv[i.*]));
+            return true;
+        } else if (std.mem.eql(u8, a, "--prompt-lookup")) {
+            self.prompt_lookup = true;
             return true;
         } else if (std.mem.eql(u8, a, "--lookahead-topk") and i.* + 1 < argv.len) {
             i.* += 1;
@@ -2207,6 +2437,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             break :blk runVerifyRdma(allocator, rest);
         } else if (std.mem.eql(u8, cmd, "hw-bench")) {
             break :blk runHwBench(allocator, rest);
+        } else if (std.mem.eql(u8, cmd, "kernel-bench")) {
+            break :blk runKernelBench(allocator, rest);
         } else if (std.mem.eql(u8, cmd, "generate")) {
             break :blk runGenerate(allocator, rest);
         } else if (std.mem.eql(u8, cmd, "bench")) {

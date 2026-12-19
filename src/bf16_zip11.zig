@@ -410,6 +410,12 @@ fn getThreadRawStripe() ![]u8 {
     return raw;
 }
 
+pub fn hasInSidecar(user_ctx: ?*const anyopaque, layer: u16, expert: u16) bool {
+    const uctx = user_ctx orelse return false;
+    const sc: *const Zip11Sidecar = @ptrCast(@alignCast(uctx));
+    return sc.lookup(layer, expert) >= 0;
+}
+
 pub fn readExpertPartCallback(
     user_ctx: ?*const anyopaque,
     store: *const safetensors.SafetensorsStore,

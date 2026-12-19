@@ -24,7 +24,8 @@ const GpuSlice = arena_mod.GpuSlice;
 const BudgetPlan = arena_mod.BudgetPlan;
 
 pub const MAX_DRAFT_TOKENS: usize = 7;
-pub const MAX_VERIFY_B: usize = 1 + MAX_DRAFT_TOKENS; // 8
+pub const MAX_TREE_NODES: usize = 16;
+pub const MAX_VERIFY_B: usize = MAX_TREE_NODES; // 16 (supports linear K<=15 prompt-lookup + multi-branch trees!)
 pub const NUM_TAP_LAYERS: usize = 5;
 pub const DRAFT_NUM_LAYERS: usize = 5;
 pub const DRAFT_SWA_WINDOW: usize = 2048;
@@ -53,6 +54,10 @@ pub const SpecStats = struct {
     emitted_tokens: u64 = 0,
     draft_ns: u64 = 0,
     verify_ns: u64 = 0,
+    tree_cycles: u64 = 0,
+    tree_side_accepts: u64 = 0,
+    lookup_cycles: u64 = 0,
+    lookup_accepted: u64 = 0,
 
     pub fn reset(self: *SpecStats) void {
         self.* = .{};
@@ -78,7 +83,7 @@ pub const BayesDepthPruner = struct {
     bin_n: [NBINS]f64 = .{ 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0 },
     t_draft_ms: f64 = 11.2,
     // Empirical M5 Ultra dual-Mac T_verify(B) prior (ms, includes GPU + SSD misses + RDMA straggler; auto-calibrated online!)
-    t_ver_ms: [MAX_VERIFY_B + 1]f64 = .{ 0.0, 175.0, 220.0, 265.0, 308.0, 352.0, 396.0, 440.0, 484.0 },
+    t_ver_ms: [MAX_DRAFT_TOKENS + 2]f64 = .{ 0.0, 175.0, 220.0, 265.0, 308.0, 352.0, 396.0, 440.0, 484.0 },
     scaled: bool = false,
 
     pub inline fn binOf(q: f64) usize {
@@ -103,15 +108,15 @@ pub const BayesDepthPruner = struct {
         if (draft_ms > 0.2 and draft_ms < 200.0) {
             self.t_draft_ms = 0.85 * self.t_draft_ms + 0.15 * draft_ms;
         }
-        if (B_ver >= 2 and B_ver <= MAX_VERIFY_B and ver_ms > 10.0 and ver_ms < 3000.0) {
+        if (B_ver >= 2 and B_ver <= MAX_DRAFT_TOKENS + 1 and ver_ms > 10.0 and ver_ms < 3000.0) {
             if (!self.scaled) {
                 const ratio = @max(0.35, @min(3.0, ver_ms / @max(self.t_ver_ms[B_ver], 1.0)));
-                for (1..MAX_VERIFY_B + 1) |i| self.t_ver_ms[i] *= ratio;
+                for (1..MAX_DRAFT_TOKENS + 2) |i| self.t_ver_ms[i] *= ratio;
                 self.scaled = true;
             } else {
                 self.t_ver_ms[B_ver] = 0.85 * self.t_ver_ms[B_ver] + 0.15 * ver_ms;
                 // Preserve gentle monotonicity across adjacent B buckets
-                for (2..MAX_VERIFY_B + 1) |i| {
+                for (2..MAX_DRAFT_TOKENS + 2) |i| {
                     if (self.t_ver_ms[i] < self.t_ver_ms[i - 1] + 5.0) {
                         self.t_ver_ms[i] = self.t_ver_ms[i - 1] + 5.0;
                     }
@@ -156,6 +161,14 @@ pub const TapCopyParams = extern struct {
     D: u32 = constants.HIDDEN_SIZE,
     num_slots: u32 = NUM_TAP_LAYERS,
     slot_idx: u32,
+};
+
+pub const TapCompactParams = extern struct {
+    D: u32 = constants.HIDDEN_SIZE,
+    num_slots: u32 = NUM_TAP_LAYERS,
+    n_keep: u32,
+    _pad: u32 = 0,
+    path: [16]u32 = @splat(0),
 };
 
 pub const DraftEmbedParams = extern struct {
@@ -302,6 +315,7 @@ pub fn quantizeBf16ToQ4_0(src_bf16: []const u16, N: usize, K: usize, dst: []u8) 
 
 pub const DraftKernelSet = struct {
     tap_copy: metal.Pipeline,
+    tap_compact: metal.Pipeline,
     embed_raw: metal.Pipeline,
     conv_prepare: metal.Pipeline,
     conv_finish_add_norm: metal.Pipeline,
@@ -316,6 +330,8 @@ pub const DraftKernelSet = struct {
     pub fn init(ctx: *metal.Context) !DraftKernelSet {
         const tap_copy = try ctx.pipeline("copy_f32_to_bf16_concat_slot");
         errdefer tap_copy.deinit();
+        const tap_compact = try ctx.pipeline("tap_compact_tree_path");
+        errdefer tap_compact.deinit();
         const embed_raw = try ctx.pipeline("draft_embed_raw_bf16");
         errdefer embed_raw.deinit();
         const conv_prepare = try ctx.pipeline("draft_grouped_conv_prepare");
@@ -339,6 +355,7 @@ pub const DraftKernelSet = struct {
 
         return .{
             .tap_copy = tap_copy,
+            .tap_compact = tap_compact,
             .embed_raw = embed_raw,
             .conv_prepare = conv_prepare,
             .conv_finish_add_norm = conv_finish_add_norm,
@@ -354,6 +371,7 @@ pub const DraftKernelSet = struct {
 
     pub fn deinit(self: *DraftKernelSet) void {
         self.tap_copy.deinit();
+        self.tap_compact.deinit();
         self.embed_raw.deinit();
         self.conv_prepare.deinit();
         self.conv_finish_add_norm.deinit();
@@ -396,6 +414,16 @@ pub const DraftKernelSet = struct {
         ctx.setArgTable(self.at);
         const total: u32 = B * @as(u32, constants.HIDDEN_SIZE / 4);
         ctx.dispatchTg((total + 255) / 256, 1, 1, 256, 1, 1);
+    }
+
+    pub fn dispatchTapCompactTreePath(self: *const DraftKernelSet, ctx: *metal.Context, tap_buf: u64, n_keep: u32, path: [16]u32) void {
+        const p = TapCompactParams{ .n_keep = n_keep, .path = path };
+        self.at.setAddr(0, tap_buf);
+        self.at.setAddr(1, ctx.pushConstants(TapCompactParams, &p));
+        ctx.setPipeline(self.tap_compact);
+        ctx.setArgTable(self.at);
+        const row_v4: u32 = @as(u32, constants.HIDDEN_SIZE / 4) * @as(u32, NUM_TAP_LAYERS);
+        ctx.dispatchTg((row_v4 + 255) / 256, 1, 1, 256, 1, 1);
     }
 
     pub fn dispatchEmbedRaw(self: *const DraftKernelSet, ctx: *metal.Context, tok_ids: u64, embed_tbl: u64, out: u64, B: u32) void {
@@ -764,6 +792,304 @@ pub fn verifyBlock(
 }
 
 // ============================================================================
+// Move 37 Round 3: Zero-Cost Prompt-Lookup N-Gram + Zero-Extra-GPU-Pass
+// CandidateSelector Multi-Branch Speculative Verification Tree (B <= 16)
+// ============================================================================
+
+pub const DraftTree = struct {
+    count: usize = 1, // total nodes including root 0 (1..MAX_TREE_NODES)
+    tokens: [MAX_TREE_NODES]u32 = @splat(0),
+    parents: [MAX_TREE_NODES]u8 = @splat(0xFF),
+    depths: [MAX_TREE_NODES]u32 = @splat(0),
+    masks: [MAX_TREE_NODES]u32 = @splat(0),
+    // Per-node child distribution q(. | u) over Top-16 candidates at slot = depths[u].
+    // count == 0 indicates deterministic delta(tok) (e.g. prompt-lookup).
+    child_dists: [MAX_TREE_NODES]CandidateDist = @splat(.{}),
+    is_tree: bool = false, // false iff strictly linear chain 0->1->...->count-1
+    is_prompt_lookup: bool = false,
+
+    pub fn fromLinear(anchor_tok: u32, prop: *const DraftProposal) DraftTree {
+        var t = DraftTree{ .count = 1 + prop.count, .is_tree = false, .is_prompt_lookup = false };
+        t.tokens[0] = anchor_tok;
+        t.parents[0] = 0xFF;
+        t.depths[0] = 0;
+        t.masks[0] = 1;
+        for (0..prop.count) |k| {
+            const idx = 1 + k;
+            t.tokens[idx] = prop.tokens[k];
+            t.parents[idx] = @intCast(idx - 1);
+            t.depths[idx] = @intCast(idx);
+            t.masks[idx] = (@as(u32, 1) << @intCast(idx + 1)) - 1;
+            t.child_dists[idx - 1] = prop.q_dists[k];
+        }
+        return t;
+    }
+};
+
+pub const TreeVerifyResult = struct {
+    accepted: usize, // accepted draft tokens (n_keep - 1)
+    n_keep: usize, // total verified nodes along accepted path including root (1..tree.count)
+    path: [MAX_TREE_NODES]u32 = @splat(0), // path[0]=0, path[1..n_keep]=accepted node indices
+    bonus_token: u32,
+    used_side_branch: bool = false,
+};
+
+/// Zero-cost backwards N-gram Prompt-Lookup drafter:
+///   - 6-gram match inside the prompt (`pos + 6 <= prompt_len`): up to 14 continuation tokens (`B <= 15`),
+///     capturing verbatim file-edit / refactoring / RAG spans with near-zero false triggers on thinking prose!
+///   - 8-gram match anywhere in `history` (last 8192 tokens): up to 14 continuation tokens (`B <= 15`)
+///     for genuine verbatim repetitions without triggering on short phrases like "We should not".
+pub noinline fn proposePromptLookup(history: []const u32, prompt_len: usize, max_k: usize) ?DraftTree {
+    const cap_k = @min(max_k, MAX_TREE_NODES - 2); // <= 14 (B <= 15)
+    if (cap_k < 4 or history.len < 16) return null;
+    const anchor_tok = history[history.len - 1];
+    const search_lo: usize = if (history.len > 8192) history.len - 8192 else 0;
+    const eff_prompt = @min(prompt_len, history.len);
+
+    // Pass 1: 6-gram inside prompt (high precision for file-edit/code-copy/quoting, zero thinking-trace noise!)
+    if (eff_prompt >= 10 and history.len >= 10) {
+        const ng: usize = 6;
+        const min_c: usize = 4;
+        const tail_start = history.len - ng;
+        if (tail_start >= ng + min_c) {
+            const tail = history[tail_start..];
+            const prompt_max_pos = if (eff_prompt >= ng + min_c) eff_prompt - ng - min_c else 0;
+            const max_pos = @min(tail_start - ng - min_c, prompt_max_pos);
+            if (eff_prompt >= ng + min_c and max_pos >= search_lo) {
+                var pos: usize = max_pos;
+                while (true) {
+                    if (history[pos + ng - 1] == anchor_tok and std.mem.eql(u32, history[pos .. pos + ng], tail)) {
+                        const match_end = pos + ng;
+                        const avail = @min(eff_prompt, tail_start) - match_end;
+                        const cont_avail = @min(cap_k, avail);
+                        if (cont_avail >= min_c) {
+                            var t = DraftTree{
+                                .count = 1 + cont_avail,
+                                .is_tree = false,
+                                .is_prompt_lookup = true,
+                            };
+                            t.tokens[0] = anchor_tok;
+                            t.parents[0] = 0xFF;
+                            t.depths[0] = 0;
+                            t.masks[0] = 1;
+                            for (0..cont_avail) |k| {
+                                const idx = 1 + k;
+                                t.tokens[idx] = history[match_end + k];
+                                t.parents[idx] = @intCast(idx - 1);
+                                t.depths[idx] = @intCast(idx);
+                                t.masks[idx] = (@as(u32, 1) << @intCast(idx + 1)) - 1;
+                            }
+                            return t;
+                        }
+                    }
+                    if (pos <= search_lo) break;
+                    pos -= 1;
+                }
+            }
+        }
+    }
+
+    // Pass 2: 8-gram anywhere in recent history (zero false triggers on short thinking phrases!)
+    {
+        const ng: usize = 8;
+        const min_c: usize = 4;
+        if (history.len >= 2 * ng + min_c) {
+            const tail_start = history.len - ng;
+            const tail = history[tail_start..];
+            const max_pos = tail_start - ng - min_c;
+            if (max_pos >= search_lo) {
+                var pos: usize = max_pos;
+                while (true) {
+                    if (history[pos + ng - 1] == anchor_tok and std.mem.eql(u32, history[pos .. pos + ng], tail)) {
+                        const match_end = pos + ng;
+                        const avail = tail_start - match_end;
+                        const cont_avail = @min(cap_k, avail);
+                        if (cont_avail >= min_c) {
+                            var t = DraftTree{
+                                .count = 1 + cont_avail,
+                                .is_tree = false,
+                                .is_prompt_lookup = true,
+                            };
+                            t.tokens[0] = anchor_tok;
+                            t.parents[0] = 0xFF;
+                            t.depths[0] = 0;
+                            t.masks[0] = 1;
+                            for (0..cont_avail) |k| {
+                                const idx = 1 + k;
+                                t.tokens[idx] = history[match_end + k];
+                                t.parents[idx] = @intCast(idx - 1);
+                                t.depths[idx] = @intCast(idx);
+                                t.masks[idx] = (@as(u32, 1) << @intCast(idx + 1)) - 1;
+                            }
+                            return t;
+                        }
+                    }
+                    if (pos <= search_lo) break;
+                    pos -= 1;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Exact lossless verification over a DraftTree:
+///   - Greedy (`temperature <= 0`): 100% bitwise identical to autoregressive target argmax!
+///   - Stochastic (`temperature > 0`): exact SpecInfer / Leviathan-Chen multi-child sequential
+///     without-replacement rejection sampling (100% exact marginal target distribution `p`).
+pub fn verifyTree(
+    tree: *const DraftTree,
+    local_topks: []const kernels_mod.LocalTopKOutput,
+    peer_topks: ?[]const kernels_mod.LocalTopKOutput,
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    rng: anytype,
+) TreeVerifyResult {
+    const B = tree.count;
+    constants.assertAlways(B >= 1 and B <= MAX_TREE_NODES, "verifyTree valid B");
+    constants.assertAlways(local_topks.len >= B, "verifyTree local_topks >= B");
+    if (peer_topks) |pt| {
+        constants.assertAlways(pt.len >= B, "verifyTree peer_topks >= B");
+    }
+
+    var res = TreeVerifyResult{
+        .accepted = 0,
+        .n_keep = 1,
+        .bonus_token = 0,
+        .used_side_branch = false,
+    };
+    res.path[0] = 0;
+
+    var cur: usize = 0;
+
+    // 1. Greedy exact tree walk
+    if (temperature <= 0.0) {
+        while (true) {
+            const pr: ?*const kernels_mod.LocalTopKOutput = if (peer_topks) |pt| &pt[cur] else null;
+            const p = buildTargetDistribution(&local_topks[cur], pr, 0.0, 1.0, 0);
+            const target_tok = p.ids[0];
+
+            var matched_child: ?usize = null;
+            for (cur + 1..B) |v| {
+                if (tree.parents[v] == cur and tree.tokens[v] == target_tok) {
+                    matched_child = v;
+                    break;
+                }
+            }
+            if (matched_child) |v| {
+                if (v != res.n_keep) res.used_side_branch = true;
+                res.path[res.n_keep] = @intCast(v);
+                res.n_keep += 1;
+                res.accepted += 1;
+                cur = v;
+            } else {
+                res.bonus_token = target_tok;
+                return res;
+            }
+        }
+    }
+
+    // 2. Stochastic exact SpecInfer / Leviathan-Chen multi-child residual tree walk
+    while (true) {
+        const pr: ?*const kernels_mod.LocalTopKOutput = if (peer_topks) |pt| &pt[cur] else null;
+        const p_orig = buildTargetDistribution(&local_topks[cur], pr, temperature, top_p, top_k);
+        var p_rem = p_orig;
+        const q_base = &tree.child_dists[cur];
+        var excl_mask: u32 = 0;
+
+        var accepted_child: ?usize = null;
+        for (cur + 1..B) |v| {
+            if (tree.parents[v] != cur) continue;
+            const d_tok = tree.tokens[v];
+            const p_d = p_rem.probOf(d_tok);
+
+            // Compute q_k (normalized q_base excluding already-rejected sibling tokens, or delta(d_tok))
+            var q_norm: f64 = 0.0;
+            var q_d: f64 = 0.0;
+            var d_q_idx: ?usize = null;
+            if (q_base.count == 0) {
+                q_norm = 1.0;
+                q_d = 1.0;
+            } else {
+                for (0..q_base.count) |ci| {
+                    if (((excl_mask >> @intCast(ci)) & 1) != 0) continue;
+                    q_norm += q_base.probs[ci];
+                    if (q_base.ids[ci] == d_tok) {
+                        d_q_idx = ci;
+                        q_d = q_base.probs[ci];
+                    }
+                }
+                if (q_norm > 1e-12) {
+                    q_d /= q_norm;
+                } else {
+                    q_d = 0.0;
+                }
+            }
+
+            const accept_prob: f64 = if (q_d <= 0.0) 0.0 else @min(1.0, p_d / q_d);
+            const u: f64 = @as(f64, rng.nextF32());
+            if (u < accept_prob) {
+                accepted_child = v;
+                break;
+            }
+
+            // Rejected child v: update residual target distribution p_rem := norm(max(0, p_rem - q_k))
+            var res_sum: f64 = 0.0;
+            for (0..p_rem.count) |i| {
+                const tok_i = p_rem.ids[i];
+                var q_v: f64 = 0.0;
+                if (q_base.count == 0) {
+                    q_v = if (tok_i == d_tok) 1.0 else 0.0;
+                } else if (q_norm > 1e-12) {
+                    for (0..q_base.count) |ci| {
+                        if (((excl_mask >> @intCast(ci)) & 1) != 0) continue;
+                        if (q_base.ids[ci] == tok_i) {
+                            q_v = q_base.probs[ci] / q_norm;
+                            break;
+                        }
+                    }
+                }
+                const diff = @max(0.0, p_rem.probs[i] - q_v);
+                p_rem.probs[i] = diff;
+                res_sum += diff;
+            }
+            if (res_sum > 1e-12) {
+                const inv_s = 1.0 / res_sum;
+                for (0..p_rem.count) |i| p_rem.probs[i] *= inv_s;
+            } else {
+                p_rem = p_orig;
+            }
+            if (d_q_idx) |ci| {
+                excl_mask |= (@as(u32, 1) << @intCast(ci));
+            }
+        }
+
+        if (accepted_child) |v| {
+            if (v != res.n_keep) res.used_side_branch = true;
+            res.path[res.n_keep] = @intCast(v);
+            res.n_keep += 1;
+            res.accepted += 1;
+            cur = v;
+        } else {
+            // Sample bonus token from residual distribution p_rem
+            const r = @as(f64, rng.nextF32());
+            var acc: f64 = 0.0;
+            var chosen = p_rem.ids[p_rem.count - 1];
+            for (0..p_rem.count) |i| {
+                acc += p_rem.probs[i];
+                if (r < acc) {
+                    chosen = p_rem.ids[i];
+                    break;
+                }
+            }
+            res.bonus_token = chosen;
+            return res;
+        }
+    }
+}
+
+// ============================================================================
 // BF16 TP=2 DFlash2 Drafter Weights & State
 // ============================================================================
 
@@ -801,6 +1127,10 @@ pub const Speculator = struct {
     adaptive_slot_thresh: f64 = 0.25,
     adaptive_cum_thresh: f64 = 0.08,
     default_draft_k: usize = MAX_DRAFT_TOKENS,
+    spec_tree: bool = false,
+    tree_max_nodes: usize = 8,
+    tree_cum_thresh: f64 = 0.18,
+    prompt_lookup: bool = false,
     zip12_weights: bool = false,
     q4_weights: bool = false,
 
@@ -1515,6 +1845,427 @@ pub const Speculator = struct {
         }
         return prop;
     }
+
+    /// Helper: compute normalized CandidateSelector probability distribution for children of
+    /// `prev_tok` at draft slot `slot_k` given pre-merged Top-16 base logits. (~3 us on CPU!)
+    fn evalSelectorDist(
+        self: *const Speculator,
+        prev_tok: u32,
+        slot_k: usize,
+        merged: []const kernels_mod.TopKEntry,
+        eff_temp: f64,
+    ) CandidateDist {
+        const g_all = self.sel_hidden_out.asConstSlice(u16);
+        const pred_cb = self.sel_pred_cb.asConstSlice(u16);
+        const succ_cb = self.sel_succ_cb.asConstSlice(u16);
+        const topk_n = @min(merged.len, DFLASH2_SELECTOR_TOP_K);
+
+        var q_vec: [DFLASH2_SELECTOR_RANK]f32 = undefined;
+        const p_off = @as(usize, prev_tok) * DFLASH2_SELECTOR_RANK;
+        const g_off = slot_k * DFLASH2_SELECTOR_RANK;
+        for (0..DFLASH2_SELECTOR_RANK) |r_i| {
+            q_vec[r_i] = kernels_mod.bf16ToF32(pred_cb[p_off + r_i]) * kernels_mod.bf16ToF32(g_all[g_off + r_i]);
+        }
+
+        var dist = CandidateDist{ .count = topk_n };
+        var scores: [DFLASH2_SELECTOR_TOP_K]f64 = undefined;
+        var best_score: f64 = -std.math.inf(f64);
+        for (0..topk_n) |c| {
+            const cid = merged[c].token_id;
+            const s_off = @as(usize, cid) * DFLASH2_SELECTOR_RANK;
+            var dot_val: f32 = 0.0;
+            for (0..DFLASH2_SELECTOR_RANK) |r_i| {
+                dot_val += q_vec[r_i] * kernels_mod.bf16ToF32(succ_cb[s_off + r_i]);
+            }
+            const sc = @as(f64, merged[c].logit) + @as(f64, dot_val);
+            scores[c] = sc;
+            dist.ids[c] = cid;
+            if (sc > best_score) best_score = sc;
+        }
+
+        const inv_t: f64 = 1.0 / @max(@as(f64, 1e-4), eff_temp);
+        var sum_p: f64 = 0.0;
+        for (0..topk_n) |c| {
+            const pr = @exp((scores[c] - best_score) * inv_t);
+            dist.probs[c] = pr;
+            sum_p += pr;
+        }
+        const inv_sum = if (sum_p > 0.0) (1.0 / sum_p) else 1.0;
+        for (0..topk_n) |c| dist.probs[c] *= inv_sum;
+        return dist;
+    }
+
+    /// Move 37 Zero-Extra-GPU-Pass CandidateSelector Best-First Speculative Tree Builder!
+    /// Runs the EXACT same single 5-layer DFlash2 forward pass (~9.8 ms), then expands a
+    /// Bayes-optimal multi-branch tree up to `max_nodes` (<= 16) in ~40-60 us on CPU.
+    pub fn proposeDFlash2Tree(
+        self: *Speculator,
+        ctx: *metal.Context,
+        ks: *kernels_mod.KernelSet,
+        rdma: ?*rdma_mod.Rdma,
+        embed_tokens_gpu: u64,
+        lm_head_local_gpu: u64,
+        pre_staged_embeds: bool,
+        anchor_tok: u32,
+        max_depth: usize,
+        max_nodes_cap: usize,
+        temperature: f32,
+        rng: anytype,
+    ) !DraftTree {
+        const K: usize = @min(max_depth, MAX_DRAFT_TOKENS);
+        const max_nodes: usize = @min(@min(self.tree_max_nodes, max_nodes_cap), MAX_TREE_NODES);
+        if (K == 0 or max_nodes <= 1) {
+            var single = DraftTree{ .count = 1 };
+            single.tokens[0] = anchor_tok;
+            single.masks[0] = 1;
+            return single;
+        }
+
+        // Run exact same single 5-layer DFlash2 GPU forward pass (populates topk_local + sel_hidden_out)
+        const H: u32 = constants.HIDDEN_SIZE;
+        const tp: u32 = self.world_size;
+        const v_local: u32 = @intCast(constants.VOCAB_SIZE / tp);
+        const B: u32 = DFLASH2_BLOCK_SIZE; // 8
+        const q_local: u32 = (DFLASH2_Q_HEADS / tp) * DFLASH2_HEAD_DIM;
+        const kv_local: u32 = (DFLASH2_KV_HEADS / tp) * DFLASH2_HEAD_DIM;
+        const hq_local: u32 = DFLASH2_Q_HEADS / tp;
+        const hk_local: u32 = DFLASH2_KV_HEADS / tp;
+        const inter_local: u32 = DFLASH2_INTERMEDIATE / tp;
+
+        const tids = self.tok_ids.asSlice(u32);
+        if (pre_staged_embeds) {
+            for (0..DFLASH2_BLOCK_SIZE) |i| tids[i] = @intCast(i);
+        } else {
+            tids[0] = anchor_tok;
+            for (1..DFLASH2_BLOCK_SIZE) |i| tids[i] = DFLASH2_MASK_TOKEN_ID;
+        }
+
+        ks.rotateArgTable();
+        try ctx.cmdBegin();
+        try ctx.encBegin();
+        self.dk.dispatchEmbedRaw(ctx, self.tok_ids.gpu_addr, embed_tokens_gpu, self.h_buf.gpu_addr, B);
+        ctx.barrier();
+
+        for (0..DRAFT_NUM_LAYERS) |l| {
+            const lw = &self.layers[l];
+            if (l == 0) {
+                self.dk.dispatchRmsNormAdd(ctx, self.h_buf.gpu_addr, self.dummy_zero.gpu_addr, lw.input_layernorm.gpu_addr, self.res_buf.gpu_addr, self.norm_buf.gpu_addr, B, false);
+                ctx.barrier();
+            } else {
+                const prev = &self.layers[l - 1];
+                self.dk.dispatchConvFinishAddNorm(ctx, self.branch_buf.gpu_addr, self.conv_proj_buf.gpu_addr, prev.mlp_conv_base.gpu_addr, self.res_buf.gpu_addr, lw.input_layernorm.gpu_addr, self.res_buf.gpu_addr, self.norm_buf.gpu_addr, B, true);
+                ctx.barrier();
+            }
+
+            ks.dispatchLinearBf16(ctx, self.norm_buf.gpu_addr, lw.attn_conv_proj.gpu_addr, self.conv_proj_buf.gpu_addr, B, DFLASH2_CONV_PROJ_DIM, H);
+            ctx.barrier();
+            self.dk.dispatchConvPrepare(ctx, self.norm_buf.gpu_addr, self.conv_proj_buf.gpu_addr, lw.attn_conv_base.gpu_addr, self.conv_out_buf.gpu_addr, B);
+            ctx.barrier();
+
+            if (self.q4_weights) {
+                self.dk.dispatchGemvQ4_0(ctx, self.conv_out_buf.gpu_addr, lw.qkv_proj.gpu_addr, self.qkv_tmp.gpu_addr, B, q_local + 2 * kv_local, H);
+            } else if (self.zip12_weights) {
+                ks.dispatchLinearZip12(ctx, self.conv_out_buf.gpu_addr, lw.qkv_proj.gpu_addr, self.qkv_tmp.gpu_addr, B, q_local + 2 * kv_local, H);
+            } else {
+                ks.dispatchLinearBf16(ctx, self.conv_out_buf.gpu_addr, lw.qkv_proj.gpu_addr, self.qkv_tmp.gpu_addr, B, q_local + 2 * kv_local, H);
+            }
+            ctx.barrier();
+            self.dk.dispatchSplitQkvQkRope(ctx, self.qkv_tmp.gpu_addr, self.q_buf.gpu_addr, self.k_buf.gpu_addr, self.v_buf.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr, .{
+                .B = B,
+                .HQ = hq_local,
+                .HK = hk_local,
+                .pos_offset = @intCast(self.ctx_len),
+                .mode = 1,
+            });
+            ctx.barrier();
+
+            self.dk.dispatchQwen3Attn(ctx, self.q_buf.gpu_addr, lw.k_cache.gpu_addr, lw.v_cache.gpu_addr, self.k_buf.gpu_addr, self.v_buf.gpu_addr, self.attn_out.gpu_addr, .{
+                .B = B,
+                .HQ = hq_local,
+                .HK = hk_local,
+                .ctx_len = @intCast(self.ctx_len),
+                .is_causal = 0,
+                .attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(DFLASH2_HEAD_DIM))),
+            });
+            ctx.barrier();
+
+            if (self.q4_weights) {
+                self.dk.dispatchGemvQ4_0(ctx, self.attn_out.gpu_addr, lw.o_proj.gpu_addr, self.branch_buf.gpu_addr, B, H, q_local);
+            } else if (self.zip12_weights) {
+                ks.dispatchLinearZip12(ctx, self.attn_out.gpu_addr, lw.o_proj.gpu_addr, self.branch_buf.gpu_addr, B, H, q_local);
+            } else {
+                ks.dispatchLinearBf16(ctx, self.attn_out.gpu_addr, lw.o_proj.gpu_addr, self.branch_buf.gpu_addr, B, H, q_local);
+            }
+            ctx.encEnd();
+            try ctx.submitAndWaitFast();
+            if (rdma) |r| {
+                const ptr = self.branch_buf.asSlice(u16).ptr;
+                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+            }
+
+            ks.rotateArgTable();
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+            self.dk.dispatchConvFinishAddNorm(ctx, self.branch_buf.gpu_addr, self.conv_proj_buf.gpu_addr, lw.attn_conv_base.gpu_addr, self.res_buf.gpu_addr, lw.post_attn_layernorm.gpu_addr, self.res_buf.gpu_addr, self.norm_buf.gpu_addr, B, true);
+            ctx.barrier();
+
+            ks.dispatchLinearBf16(ctx, self.norm_buf.gpu_addr, lw.mlp_conv_proj.gpu_addr, self.conv_proj_buf.gpu_addr, B, DFLASH2_CONV_PROJ_DIM, H);
+            ctx.barrier();
+            self.dk.dispatchConvPrepare(ctx, self.norm_buf.gpu_addr, self.conv_proj_buf.gpu_addr, lw.mlp_conv_base.gpu_addr, self.conv_out_buf.gpu_addr, B);
+            ctx.barrier();
+
+            if (self.q4_weights) {
+                self.dk.dispatchGemvQ4_0(ctx, self.conv_out_buf.gpu_addr, lw.gate_up_proj.gpu_addr, self.gate_up_tmp.gpu_addr, B, 2 * inter_local, H);
+            } else if (self.zip12_weights) {
+                ks.dispatchLinearZip12(ctx, self.conv_out_buf.gpu_addr, lw.gate_up_proj.gpu_addr, self.gate_up_tmp.gpu_addr, B, 2 * inter_local, H);
+            } else {
+                ks.dispatchLinearBf16(ctx, self.conv_out_buf.gpu_addr, lw.gate_up_proj.gpu_addr, self.gate_up_tmp.gpu_addr, B, 2 * inter_local, H);
+            }
+            ctx.barrier();
+            self.dk.dispatchSwigluFused(ctx, self.gate_up_tmp.gpu_addr, self.mlp_mid.gpu_addr, B, inter_local);
+            ctx.barrier();
+
+            if (self.q4_weights) {
+                self.dk.dispatchGemvQ4_0(ctx, self.mlp_mid.gpu_addr, lw.down_proj.gpu_addr, self.branch_buf.gpu_addr, B, H, inter_local);
+            } else if (self.zip12_weights) {
+                ks.dispatchLinearZip12(ctx, self.mlp_mid.gpu_addr, lw.down_proj.gpu_addr, self.branch_buf.gpu_addr, B, H, inter_local);
+            } else {
+                ks.dispatchLinearBf16(ctx, self.mlp_mid.gpu_addr, lw.down_proj.gpu_addr, self.branch_buf.gpu_addr, B, H, inter_local);
+            }
+            ctx.encEnd();
+            try ctx.submitAndWaitFast();
+            if (rdma) |r| {
+                const ptr = self.branch_buf.asSlice(u16).ptr;
+                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+            }
+
+            ks.rotateArgTable();
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+        }
+
+        const last = &self.layers[DRAFT_NUM_LAYERS - 1];
+        self.dk.dispatchConvFinishAddNorm(ctx, self.branch_buf.gpu_addr, self.conv_proj_buf.gpu_addr, last.mlp_conv_base.gpu_addr, self.res_buf.gpu_addr, self.final_norm.gpu_addr, self.res_buf.gpu_addr, self.norm_buf.gpu_addr, B, true);
+        ctx.barrier();
+
+        const pred_h_addr = self.norm_buf.gpu_addr + @as(u64, constants.HIDDEN_SIZE * 2);
+        ks.dispatchLmHeadBf16(ctx, pred_h_addr, lm_head_local_gpu, self.base_logits.gpu_addr, .{
+            .M = @intCast(K),
+            .V_local = v_local,
+            .K = H,
+        });
+        if (self.rank == 0) {
+            ks.dispatchGemvBf16(ctx, pred_h_addr, self.sel_hidden_proj.gpu_addr, self.sel_hidden_out.gpu_addr, @intCast(K), @intCast(DFLASH2_SELECTOR_RANK), H);
+        }
+        ctx.barrier();
+
+        ks.dispatchTopKReduceLocal(ctx, self.base_logits.gpu_addr, self.topk_local.gpu_addr, .{
+            .M = @intCast(K),
+            .V_local = v_local,
+            .vocab_offset = self.rank * v_local,
+            .k_out = @intCast(DFLASH2_SELECTOR_TOP_K),
+        });
+        ctx.encEnd();
+        try ctx.submitAndWaitFast();
+
+        var peer_topk: [MAX_DRAFT_TOKENS]kernels_mod.LocalTopKOutput = undefined;
+        if (rdma) |r| {
+            try r.exchange(self.topk_local.asBytes().ptr, @ptrCast(&peer_topk), K * @sizeOf(kernels_mod.LocalTopKOutput));
+        }
+        if (self.rank != 0) return .{};
+
+        // Pre-merge Top-16 base logits for all K future slots
+        const local_topks = self.topk_local.asConstSlice(kernels_mod.LocalTopKOutput);
+        var slot_merged: [MAX_DRAFT_TOKENS][DFLASH2_SELECTOR_TOP_K]kernels_mod.TopKEntry = undefined;
+        var slot_merged_n: [MAX_DRAFT_TOKENS]usize = @splat(0);
+
+        for (0..K) |slot_k| {
+            var tmp: [32]kernels_mod.TopKEntry = undefined;
+            var n_m: usize = 0;
+            const c0 = @min(local_topks[slot_k].count, DFLASH2_SELECTOR_TOP_K);
+            for (0..c0) |i| {
+                tmp[n_m] = local_topks[slot_k].entries[i];
+                n_m += 1;
+            }
+            if (tp == 2) {
+                const c1 = @min(peer_topk[slot_k].count, DFLASH2_SELECTOR_TOP_K);
+                for (0..c1) |i| {
+                    tmp[n_m] = peer_topk[slot_k].entries[i];
+                    n_m += 1;
+                }
+            }
+            std.mem.sort(kernels_mod.TopKEntry, tmp[0..n_m], {}, struct {
+                fn lt(_: void, a: kernels_mod.TopKEntry, b: kernels_mod.TopKEntry) bool {
+                    if (a.logit != b.logit) return a.logit > b.logit;
+                    return a.token_id < b.token_id;
+                }
+            }.lt);
+            const topk_n = @min(n_m, DFLASH2_SELECTOR_TOP_K);
+            @memcpy(slot_merged[slot_k][0..topk_n], tmp[0..topk_n]);
+            slot_merged_n[slot_k] = topk_n;
+        }
+
+        // Best-First Bayes-Optimal CandidateSelector Tree Expansion (~40 us on CPU!)
+        const eff_temp: f64 = if (temperature <= 0.0) 1.0 else @max(@as(f64, 1e-4), @as(f64, temperature));
+        var tree = DraftTree{ .count = 1, .is_tree = false, .is_prompt_lookup = false };
+        tree.tokens[0] = anchor_tok;
+        tree.parents[0] = 0xFF;
+        tree.depths[0] = 0;
+        tree.masks[0] = 1;
+        tree.child_dists[0] = self.evalSelectorDist(anchor_tok, 0, slot_merged[0][0..slot_merged_n[0]], eff_temp);
+
+        var cum_weight: [MAX_TREE_NODES]f64 = @splat(0.0);
+        cum_weight[0] = 1.0;
+        var used_mask: [MAX_TREE_NODES]u32 = @splat(0);
+        var child_cnt: [MAX_TREE_NODES]u8 = @splat(0);
+        const MAX_FANOUT: u8 = 3;
+
+        if (temperature <= 0.0) {
+            // Move 37 Dominance-Guaranteed Adaptive-K Spine + Spare-Slot Side-Branch Tree:
+            // Phase 1: Build the EXACT adaptive-K linear spine (`adaptive_slot_thresh`, `adaptive_cum_thresh`)
+            // so confident coding/markdown prompts incur ZERO extra MoE unique-expert overhead vs baseline!
+            var cur_u: usize = 0;
+            for (0..K) |slot_k| {
+                if (tree.count >= max_nodes) break;
+                const dist = &tree.child_dists[cur_u];
+                if (dist.count == 0) break;
+                var best_c: usize = 0;
+                var best_p: f64 = -1.0;
+                for (0..dist.count) |c| {
+                    if (dist.probs[c] > best_p) {
+                        best_p = dist.probs[c];
+                        best_c = c;
+                    }
+                }
+                const next_cum = cum_weight[cur_u] * best_p;
+                if (self.adaptive_k and adaptiveKShouldStop(slot_k, best_p, next_cum, self.adaptive_slot_thresh, self.adaptive_cum_thresh)) {
+                    break;
+                }
+                const v = tree.count;
+                const cand_tok = dist.ids[best_c];
+                used_mask[cur_u] |= (@as(u32, 1) << @intCast(best_c));
+                child_cnt[cur_u] += 1;
+                tree.tokens[v] = cand_tok;
+                tree.parents[v] = @intCast(cur_u);
+                tree.depths[v] = @intCast(slot_k + 1);
+                tree.masks[v] = tree.masks[cur_u] | (@as(u32, 1) << @intCast(v));
+                cum_weight[v] = next_cum;
+                if (tree.depths[v] < K) {
+                    const dk_slot: usize = @intCast(tree.depths[v]);
+                    tree.child_dists[v] = self.evalSelectorDist(cand_tok, dk_slot, slot_merged[dk_slot][0..slot_merged_n[dk_slot]], 1.0);
+                }
+                tree.count += 1;
+                cur_u = v;
+            }
+
+            // Phase 2: Only when the linear spine stopped early (`tree.count < max_nodes`), invest up to
+            // 2 spare Tile-0 slots on the highest-ROI side branch (`cum >= tree_cum_thresh`) + its continuation!
+            var side_added: usize = 0;
+            const max_side: usize = 2;
+            while (tree.count < max_nodes and side_added < max_side) {
+                var best_u: usize = 0;
+                var best_c: usize = 0;
+                var best_score: f64 = -1.0;
+
+                for (0..tree.count) |u| {
+                    if (tree.depths[u] >= K or child_cnt[u] >= MAX_FANOUT) continue;
+                    const dist = &tree.child_dists[u];
+                    for (0..dist.count) |c| {
+                        if (((used_mask[u] >> @intCast(c)) & 1) != 0) continue;
+                        const sc = cum_weight[u] * dist.probs[c];
+                        if (sc > best_score) {
+                            best_score = sc;
+                            best_u = u;
+                            best_c = c;
+                        }
+                    }
+                }
+                if (best_score < self.tree_cum_thresh) break;
+
+                const v = tree.count;
+                const cand_tok = tree.child_dists[best_u].ids[best_c];
+                used_mask[best_u] |= (@as(u32, 1) << @intCast(best_c));
+                child_cnt[best_u] += 1;
+                tree.tokens[v] = cand_tok;
+                tree.parents[v] = @intCast(best_u);
+                tree.depths[v] = tree.depths[best_u] + 1;
+                tree.masks[v] = tree.masks[best_u] | (@as(u32, 1) << @intCast(v));
+                cum_weight[v] = best_score;
+                if (tree.depths[v] < K) {
+                    const dk_slot: usize = @intCast(tree.depths[v]);
+                    tree.child_dists[v] = self.evalSelectorDist(cand_tok, dk_slot, slot_merged[dk_slot][0..slot_merged_n[dk_slot]], 1.0);
+                }
+                tree.count += 1;
+                side_added += 1;
+            }
+        } else {
+            while (tree.count < max_nodes) {
+                // Stochastic 100% Unbiased Best-First: select parent u solely from q_rem(u) (no RNG!),
+                // THEN sample x_k ~ q_k without replacement so verifyTree is 100% mathematically exact!
+                var best_u: usize = 0;
+                var best_prio: f64 = -1.0;
+                var best_rem_mass: f64 = 0.0;
+
+                for (0..tree.count) |u| {
+                    if (tree.depths[u] >= K or child_cnt[u] >= MAX_FANOUT) continue;
+                    const dist = &tree.child_dists[u];
+                    var rem_m: f64 = 0.0;
+                    var max_p: f64 = 0.0;
+                    for (0..dist.count) |c| {
+                        if (((used_mask[u] >> @intCast(c)) & 1) != 0) continue;
+                        rem_m += dist.probs[c];
+                        if (dist.probs[c] > max_p) max_p = dist.probs[c];
+                    }
+                    if (rem_m <= 1e-6) continue;
+                    const prio = cum_weight[u] * max_p;
+                    if (prio > best_prio) {
+                        best_prio = prio;
+                        best_u = u;
+                        best_rem_mass = rem_m;
+                    }
+                }
+                if (best_prio <= 0.0) break;
+                if (tree.count >= 2 and best_prio < self.tree_cum_thresh) break;
+
+                // Sample child c_pick ~ q_k (unbiased without replacement from child_dists[best_u])
+                const dist = &tree.child_dists[best_u];
+                const r = @as(f64, rng.nextF32()) * best_rem_mass;
+                var acc: f64 = 0.0;
+                var pick: usize = 0;
+                for (0..dist.count) |c| {
+                    if (((used_mask[best_u] >> @intCast(c)) & 1) != 0) continue;
+                    pick = c;
+                    acc += dist.probs[c];
+                    if (r < acc) break;
+                }
+
+                const v = tree.count;
+                const cand_tok = dist.ids[pick];
+                used_mask[best_u] |= (@as(u32, 1) << @intCast(pick));
+                child_cnt[best_u] += 1;
+
+                tree.tokens[v] = cand_tok;
+                tree.parents[v] = @intCast(best_u);
+                tree.depths[v] = tree.depths[best_u] + 1;
+                tree.masks[v] = tree.masks[best_u] | (@as(u32, 1) << @intCast(v));
+                cum_weight[v] = cum_weight[best_u] * dist.probs[pick];
+                if (tree.depths[v] < K) {
+                    const dk_slot: usize = @intCast(tree.depths[v]);
+                    tree.child_dists[v] = self.evalSelectorDist(cand_tok, dk_slot, slot_merged[dk_slot][0..slot_merged_n[dk_slot]], eff_temp);
+                }
+                tree.count += 1;
+            }
+        }
+
+        tree.is_tree = false;
+        for (1..tree.count) |i| {
+            if (tree.parents[i] != i - 1) {
+                tree.is_tree = true;
+                break;
+            }
+        }
+        return tree;
+    }
 };
 
 // ============================================================================
@@ -1555,4 +2306,153 @@ test "verifyBlock greedy 100% exact prefix accept & mismatch correction" {
     const vr2 = verifyBlock(&prop, &locals, null, 0.0, 1.0, 0, &rng);
     try std.testing.expectEqual(@as(usize, 3), vr2.accepted);
     try std.testing.expectEqual(@as(u32, 40), vr2.bonus_token);
+}
+
+test "proposePromptLookup finds 6-gram prompt and 8-gram history matches cleanly" {
+    const hist = [_]u32{ 1, 2, 3, 4, 5, 6, 100, 101, 102, 103, 9, 8, 1, 2, 3, 4, 5, 6 };
+    const t = proposePromptLookup(&hist, 12, 10).?;
+    try std.testing.expect(t.is_prompt_lookup);
+    try std.testing.expect(!t.is_tree);
+    try std.testing.expectEqual(@as(usize, 7), t.count); // root(6) + [100,101,102,103,9,8]
+    try std.testing.expectEqual(@as(u32, 6), t.tokens[0]);
+    try std.testing.expectEqual(@as(u32, 100), t.tokens[1]);
+    try std.testing.expectEqual(@as(u32, 103), t.tokens[4]);
+
+    // Self-overlapping repeated tokens must never underflow
+    const rep = [_]u32{ 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 };
+    const tr = proposePromptLookup(&rep, 0, 15).?;
+    try std.testing.expect(tr.count >= 5 and tr.count <= 15);
+}
+
+test "verifyTree greedy side-branch acceptance and exact path compaction" {
+    const DummyRng = struct {
+        pub fn nextF32(_: *@This()) f32 {
+            return 0.5;
+        }
+    };
+    var rng = DummyRng{};
+
+    // Tree: 0(anchor) -> 1(tok=10) -> 2(tok=20), and side branch 0 -> 3(tok=11) -> 4(tok=21)
+    var tree = DraftTree{ .count = 5, .is_tree = true };
+    tree.tokens[0] = 1;
+    tree.parents[0] = 0xFF;
+    tree.depths[0] = 0;
+    tree.masks[0] = 0b00001;
+
+    tree.tokens[1] = 10;
+    tree.parents[1] = 0;
+    tree.depths[1] = 1;
+    tree.masks[1] = 0b00011;
+
+    tree.tokens[2] = 20;
+    tree.parents[2] = 1;
+    tree.depths[2] = 2;
+    tree.masks[2] = 0b00111;
+
+    tree.tokens[3] = 11;
+    tree.parents[3] = 0;
+    tree.depths[3] = 1;
+    tree.masks[3] = 0b01001;
+
+    tree.tokens[4] = 21;
+    tree.parents[4] = 3;
+    tree.depths[4] = 2;
+    tree.masks[4] = 0b11001;
+
+    var locals: [5]kernels_mod.LocalTopKOutput = @splat(.{
+        .max_logit = 0,
+        .sum_exp = 0,
+        .count = 1,
+        ._pad = 0,
+        .entries = @splat(.{ .logit = -1e9, .token_id = 0xFFFF_FFFF }),
+    });
+    locals[0].entries[0] = .{ .logit = 5.0, .token_id = 11 }; // chooses side branch node 3!
+    locals[1].entries[0] = .{ .logit = 5.0, .token_id = 99 };
+    locals[2].entries[0] = .{ .logit = 5.0, .token_id = 99 };
+    locals[3].entries[0] = .{ .logit = 6.0, .token_id = 21 }; // chooses node 4!
+    locals[4].entries[0] = .{ .logit = 7.0, .token_id = 77 }; // bonus token 77
+
+    const vr = verifyTree(&tree, &locals, null, 0.0, 1.0, 0, &rng);
+    try std.testing.expectEqual(@as(usize, 2), vr.accepted);
+    try std.testing.expectEqual(@as(usize, 3), vr.n_keep);
+    try std.testing.expect(vr.used_side_branch);
+    try std.testing.expectEqual(@as(u32, 0), vr.path[0]);
+    try std.testing.expectEqual(@as(u32, 3), vr.path[1]);
+    try std.testing.expectEqual(@as(u32, 4), vr.path[2]);
+    try std.testing.expectEqual(@as(u32, 77), vr.bonus_token);
+}
+
+test "verifyTree stochastic T>0 matches exact target distribution over 20k trials" {
+    var prng = std.Random.DefaultPrng.init(42);
+    const RngWrap = struct {
+        r: *std.Random.DefaultPrng,
+        pub fn nextF32(self: *@This()) f32 {
+            return self.r.random().float(f32);
+        }
+    };
+    var rng = RngWrap{ .r = &prng };
+
+    // Target distribution at root: tok 10 (~0.5), tok 11 (~0.35), tok 12 (~0.15)
+    var locals: [3]kernels_mod.LocalTopKOutput = @splat(.{
+        .max_logit = 0,
+        .sum_exp = 0,
+        .count = 3,
+        ._pad = 0,
+        .entries = @splat(.{ .logit = -1e9, .token_id = 0xFFFF_FFFF }),
+    });
+    locals[0].entries[0] = .{ .logit = @floatCast(@log(@as(f64, 0.50))), .token_id = 10 };
+    locals[0].entries[1] = .{ .logit = @floatCast(@log(@as(f64, 0.35))), .token_id = 11 };
+    locals[0].entries[2] = .{ .logit = @floatCast(@log(@as(f64, 0.15))), .token_id = 12 };
+    locals[1].count = 1;
+    locals[1].entries[0] = .{ .logit = 1.0, .token_id = 99 };
+    locals[2].count = 1;
+    locals[2].entries[0] = .{ .logit = 1.0, .token_id = 99 };
+
+    // Draft distribution q_base: mismatched! (0.20, 0.60, 0.20)
+    var q_base = CandidateDist{ .count = 3 };
+    q_base.ids[0] = 10;
+    q_base.probs[0] = 0.20;
+    q_base.ids[1] = 11;
+    q_base.probs[1] = 0.60;
+    q_base.ids[2] = 12;
+    q_base.probs[2] = 0.20;
+
+    var counts = [3]usize{ 0, 0, 0 };
+    const trials: usize = 20000;
+    for (0..trials) |_| {
+        // Sample 2 children without replacement from q_base
+        var tree = DraftTree{ .count = 3, .is_tree = true };
+        tree.tokens[0] = 1;
+        tree.parents[0] = 0xFF;
+        tree.child_dists[0] = q_base;
+
+        const r1: f64 = rng.nextF32();
+        var c1: usize = 2;
+        if (r1 < 0.20) c1 = 0 else if (r1 < 0.80) c1 = 1;
+        tree.tokens[1] = q_base.ids[c1];
+        tree.parents[1] = 0;
+
+        const rem_m = 1.0 - q_base.probs[c1];
+        const r2: f64 = @as(f64, rng.nextF32()) * rem_m;
+        var acc: f64 = 0.0;
+        var c2: usize = 0;
+        for (0..3) |ci| {
+            if (ci == c1) continue;
+            c2 = ci;
+            acc += q_base.probs[ci];
+            if (r2 < acc) break;
+        }
+        tree.tokens[2] = q_base.ids[c2];
+        tree.parents[2] = 0;
+
+        const vr = verifyTree(&tree, &locals, null, 1.0, 1.0, 0, &rng);
+        const emitted = if (vr.accepted > 0) tree.tokens[vr.path[1]] else vr.bonus_token;
+        counts[emitted - 10] += 1;
+    }
+    const f0 = @as(f64, @floatFromInt(counts[0])) / @as(f64, trials);
+    const f1 = @as(f64, @floatFromInt(counts[1])) / @as(f64, trials);
+    const f2 = @as(f64, @floatFromInt(counts[2])) / @as(f64, trials);
+    try std.testing.expect(@abs(f0 - 0.50) < 0.015);
+    try std.testing.expect(@abs(f1 - 0.35) < 0.015);
+    try std.testing.expect(@abs(f2 - 0.15) < 0.015);
 }

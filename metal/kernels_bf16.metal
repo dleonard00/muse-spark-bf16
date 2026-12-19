@@ -1255,13 +1255,21 @@ static inline void unpack_zip12_dense_x8_bf16_tg(
     uint32_t e4  = *(device const uint32_t*)(w_base + exp4_off + (uint64_t)row * (uint64_t)(K >> 1) + (k >> 1));
     uint32_t has_esc = (e4 & (e4 >> 1) & (e4 >> 2) & (e4 >> 3)) & 0x11111111u;
     if (has_esc == 0u) {
-        #pragma clang loop unroll(full)
-        for (uint j = 0u; j < 8u; ++j) {
-            uint s_m = (uint)((sm8 >> (j * 8u)) & 0xFFu);
-            uint code = (e4 >> (j * 4u)) & 0xFu;
-            uint bits = ((s_m & 0x80u) << 8) | ((base_exp + code) << 7) | (s_m & 0x7Fu);
-            dst[j] = as_type<bfloat>((ushort)bits);
-        }
+        uint sm_lo = (uint)sm8;
+        uint sm_hi = (uint)(sm8 >> 32);
+        uint e_lo = e4;
+        uint e_hi = e4 >> 16;
+        uint base_sh = base_exp << 7;
+        ushort4 b0, b1;
+        uint s0 = sm_lo & 0xFFu;         b0.x = (ushort)(((s0 & 0x80u) << 8) | (base_sh + ((e_lo & 0xFu) << 7)) | (s0 & 0x7Fu));
+        uint s1 = (sm_lo >> 8) & 0xFFu;  b0.y = (ushort)(((s1 & 0x80u) << 8) | (base_sh + (((e_lo >> 4) & 0xFu) << 7)) | (s1 & 0x7Fu));
+        uint s2 = (sm_lo >> 16) & 0xFFu; b0.z = (ushort)(((s2 & 0x80u) << 8) | (base_sh + (((e_lo >> 8) & 0xFu) << 7)) | (s2 & 0x7Fu));
+        uint s3 = sm_lo >> 24;           b0.w = (ushort)(((s3 & 0x80u) << 8) | (base_sh + (((e_lo >> 12) & 0xFu) << 7)) | (s3 & 0x7Fu));
+        uint s4 = sm_hi & 0xFFu;         b1.x = (ushort)(((s4 & 0x80u) << 8) | (base_sh + ((e_hi & 0xFu) << 7)) | (s4 & 0x7Fu));
+        uint s5 = (sm_hi >> 8) & 0xFFu;  b1.y = (ushort)(((s5 & 0x80u) << 8) | (base_sh + (((e_hi >> 4) & 0xFu) << 7)) | (s5 & 0x7Fu));
+        uint s6 = (sm_hi >> 16) & 0xFFu; b1.z = (ushort)(((s6 & 0x80u) << 8) | (base_sh + (((e_hi >> 8) & 0xFu) << 7)) | (s6 & 0x7Fu));
+        uint s7 = sm_hi >> 24;           b1.w = (ushort)(((s7 & 0x80u) << 8) | (base_sh + (((e_hi >> 12) & 0xFu) << 7)) | (s7 & 0x7Fu));
+        *(threadgroup ulong2*)dst = ulong2(as_type<ulong>(b0), as_type<ulong>(b1));
     } else {
         device const uint32_t* esc_data = (device const uint32_t*)(w_base + esc_data_off);
         #pragma clang loop unroll(full)
@@ -1401,8 +1409,8 @@ kernel void gemv_zip12_to_f32(
     }
 }
 
-template <typename OutT>
-static inline void gemm_zip12_nax_impl(
+template <uint BM, typename OutT>
+static inline void gemm_zip12_nax_coalesced_impl(
     device const bfloat* A,
     device const uchar* W,
     device OutT* C,
@@ -1414,50 +1422,68 @@ static inline void gemm_zip12_nax_impl(
 ) {
     uint nt = (p.N + 63u) >> 6;
     uint n0 = stripe_tile_id(tgid.x, nt) * 64u;
-    uint m0 = tgid.y * 32u;
+    uint m0 = tgid.y * BM;
     if (m0 >= p.M || n0 >= p.N) return;
-    uint cnt = min(32u, p.M - m0);
+    uint cnt = min(BM, p.M - m0);
 
-    constexpr auto desc = matmul2d_descriptor(32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc = matmul2d_descriptor(BM, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
 
-    auto tA = tensor<threadgroup bfloat, extents<int32_t, 32, 32>, tensor_inline>(&smA[0][0], extents<int32_t, 32, 32>());
+    auto tA = tensor<threadgroup bfloat, extents<int32_t, 32, BM>, tensor_inline>(&smA[0][0], extents<int32_t, 32, BM>());
     auto tB = tensor<threadgroup bfloat, extents<int32_t, 32, 64>, tensor_inline>(&smB[0][0], extents<int32_t, 32, 64>());
 
-    uint w_r = tid >> 1;
-    uint w_h = tid & 1u;
-    uint row_g = n0 + w_r;
-    bool valid_w_row = (row_g < p.N);
-    uint base_exp = 107u, es0 = 0u, es1 = 0u;
-    if (valid_w_row) {
-        device const uint32_t* offs = (device const uint32_t*)(W + p.esc_offs_off);
-        base_exp = offs[p.N + 1u];
-        es0 = offs[row_g];
-        es1 = offs[row_g + 1u];
+    // Coalesced BK=32: 4 consecutive lanes (lane_k = tid & 3) read 32 contiguous bytes of 1 row!
+    // 32 rows per pass x 2 passes = 64 rows of W (smB[64][32], only 4 KiB!).
+    uint lane_k = tid & 3u;
+    uint rg = tid >> 2; // 0..31
+    device const uint32_t* offs = (device const uint32_t*)(W + p.esc_offs_off);
+    uint base_exp = offs[p.N + 1u];
+
+    uint es0[2], es1[2];
+    #pragma clang loop unroll(full)
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint row_g = n0 + pass * 32u + rg;
+        if (row_g < p.N) {
+            es0[pass] = offs[row_g];
+            es1[pass] = offs[row_g + 1u];
+        } else {
+            es0[pass] = 0u;
+            es1[pass] = 0u;
+        }
     }
 
-    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
     }
 
-    uint a_r = tid >> 2;
-    uint a_c = (tid & 3u) << 3;
+    uint a_c = lane_k << 3; // 0, 8, 16, 24
+    constexpr uint A_PASSES = BM / 32u;
     for (uint k = 0u; k < p.K; k += 32u) {
-        if (a_r < cnt && (k + a_c + 8u) <= p.K) {
-            *(threadgroup ulong2*)&smA[a_r][a_c] = *(device const ulong2*)(A + (uint64_t)(m0 + a_r) * (uint64_t)p.K + k + a_c);
-        } else {
-            for (uint j = 0u; j < 8u; ++j) {
-                smA[a_r][a_c + j] = (a_r < cnt && (k + a_c + j) < p.K) ? A[(uint64_t)(m0 + a_r) * (uint64_t)p.K + k + a_c + j] : (bfloat)0.0f;
+        #pragma clang loop unroll(full)
+        for (uint ap = 0u; ap < A_PASSES; ++ap) {
+            uint ar = ap * 32u + rg;
+            if (ar < cnt && (k + a_c + 8u) <= p.K) {
+                *(threadgroup ulong2*)&smA[ar][a_c] = *(device const ulong2*)(A + (uint64_t)(m0 + ar) * (uint64_t)p.K + k + a_c);
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 8u; ++j) {
+                    smA[ar][a_c + j] = (ar < cnt && (k + a_c + j) < p.K) ? A[(uint64_t)(m0 + ar) * (uint64_t)p.K + k + a_c + j] : (bfloat)0.0f;
+                }
             }
         }
-        uint k_col = k + (w_h << 4);
-        if (valid_w_row && (k_col + 16u) <= p.K) {
-            unpack_zip12_dense_x8_bf16_tg(W, row_g, k_col,      p.K, p.exp4_off, p.esc_data_off, base_exp, es0, es1, &smB[w_r][w_h << 4]);
-            unpack_zip12_dense_x8_bf16_tg(W, row_g, k_col + 8u, p.K, p.exp4_off, p.esc_data_off, base_exp, es0, es1, &smB[w_r][(w_h << 4) + 8u]);
-        } else {
-            for (uint j = 0u; j < 16u; ++j) smB[w_r][(w_h << 4) + j] = (bfloat)0.0f;
+
+        uint k_col = k + a_c;
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint wr = pass * 32u + rg;
+            uint row_g = n0 + wr;
+            if (row_g < p.N && (k_col + 8u) <= p.K) {
+                unpack_zip12_dense_x8_bf16_tg(W, row_g, k_col, p.K, p.exp4_off, p.esc_data_off, base_exp, es0[pass], es1[pass], &smB[wr][a_c]);
+            } else {
+                *(threadgroup ulong2*)&smB[wr][a_c] = ulong2(0ull, 0ull);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         op.run(tA, tB, cT);
@@ -1485,9 +1511,9 @@ kernel void gemm_zip12_nax(
     uint2 tgid                    [[threadgroup_position_in_grid]],
     uint tid                      [[thread_index_in_threadgroup]]
 ) {
-    threadgroup bfloat smA[32][32];
+    threadgroup bfloat smA[64][32];
     threadgroup bfloat smB[64][32];
-    gemm_zip12_nax_impl<bfloat>(A, W, C, p, tgid, tid, smA, smB);
+    gemm_zip12_nax_coalesced_impl<64u, bfloat>(A, W, C, p, tgid, tid, smA, smB);
 }
 
 kernel void gemm_zip12_to_f32_nax(
@@ -1498,7 +1524,7 @@ kernel void gemm_zip12_to_f32_nax(
     uint2 tgid                    [[threadgroup_position_in_grid]],
     uint tid                      [[thread_index_in_threadgroup]]
 ) {
-    threadgroup bfloat smA[32][32];
+    threadgroup bfloat smA[64][32];
     threadgroup bfloat smB[64][32];
-    gemm_zip12_nax_impl<float>(A, W, C, p, tgid, tid, smA, smB);
+    gemm_zip12_nax_coalesced_impl<64u, float>(A, W, C, p, tgid, tid, smA, smB);
 }

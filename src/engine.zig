@@ -374,6 +374,10 @@ pub const TelemetryReport = struct {
     spec_accept_pct: f64 = 0.0,
     spec_draft_ms: f64 = 0.0,
     spec_verify_ms: f64 = 0.0,
+    spec_tree_cycles: u64 = 0,
+    spec_tree_side_accepts: u64 = 0,
+    spec_lookup_cycles: u64 = 0,
+    spec_lookup_accepted: u64 = 0,
     prof_decode_calls: u64 = 0,
     prof_rdma_o_ms: f64 = 0.0,
     prof_cb1_ms: f64 = 0.0,
@@ -472,13 +476,6 @@ pub const TelemetryReport = struct {
             \\  "spec_accept_pct": {d:.2},
             \\  "spec_draft_ms": {d:.2},
             \\  "spec_verify_ms": {d:.2},
-            \\  "prof_decode_calls": {d},
-            \\  "prof_rdma_o_ms": {d:.2},
-            \\  "prof_cb1_ms": {d:.2},
-            \\  "prof_moe_io_ms": {d:.2},
-            \\  "prof_moe_gpu_ms": {d:.2},
-            \\  "prof_rdma_moe_ms": {d:.2},
-            \\  "prof_cb3_ms": {d:.2}
         ,
             .{
                 self.rank1_dense_ram_bytes,
@@ -506,6 +503,31 @@ pub const TelemetryReport = struct {
                 self.spec_accept_pct,
                 self.spec_draft_ms,
                 self.spec_verify_ms,
+            },
+        );
+        defer allocator.free(s2);
+        try out.appendSlice(allocator, s2);
+
+        const s3 = try std.fmt.allocPrint(
+            allocator,
+            \\
+            \\  "spec_tree_cycles": {d},
+            \\  "spec_tree_side_accepts": {d},
+            \\  "spec_lookup_cycles": {d},
+            \\  "spec_lookup_accepted": {d},
+            \\  "prof_decode_calls": {d},
+            \\  "prof_rdma_o_ms": {d:.2},
+            \\  "prof_cb1_ms": {d:.2},
+            \\  "prof_moe_io_ms": {d:.2},
+            \\  "prof_moe_gpu_ms": {d:.2},
+            \\  "prof_rdma_moe_ms": {d:.2},
+            \\  "prof_cb3_ms": {d:.2}
+        ,
+            .{
+                self.spec_tree_cycles,
+                self.spec_tree_side_accepts,
+                self.spec_lookup_cycles,
+                self.spec_lookup_accepted,
                 self.prof_decode_calls,
                 self.prof_rdma_o_ms,
                 self.prof_cb1_ms,
@@ -515,8 +537,8 @@ pub const TelemetryReport = struct {
                 self.prof_cb3_ms,
             },
         );
-        defer allocator.free(s2);
-        try out.appendSlice(allocator, s2);
+        defer allocator.free(s3);
+        try out.appendSlice(allocator, s3);
     }
 };
 
@@ -566,6 +588,10 @@ pub const EngineConfig = struct {
     bayes_pruner: bool = false,
     adaptive_slot_thresh: f64 = 0.25,
     adaptive_cum_thresh: f64 = 0.08,
+    spec_tree: bool = false,
+    tree_max_nodes: usize = 8,
+    tree_cum_thresh: f64 = 0.18,
+    prompt_lookup: bool = false,
     fast_rdma: bool = false,
     lookahead_topk: usize = 3,
     expert_profile_path: ?[]const u8 = null,
@@ -660,6 +686,13 @@ const CtrlOp = enum(u32) {
     draft_ingest_ctx = 9,
     draft_propose_dflash2 = 10,
     gather_expert_hist = 11,
+    forward_chunk_tree = 12,
+    compact_tree_kv = 13,
+};
+
+const TreeMaskPayload = extern struct {
+    depths: [16]u32,
+    masks: [16]u32,
 };
 
 const CtrlHeader = extern struct {
@@ -997,6 +1030,10 @@ pub const Engine = struct {
     kv_token_history: std.ArrayList(u32) = .empty,
     kv_had_media: bool = false,
     stream_is_a: bool = true,
+    active_tree_mode: bool = false,
+    active_spec_verify: bool = false,
+    active_tree_depths: [16]u32 = @splat(0),
+    active_tree_masks: [16]u32 = @splat(0),
     peak_wired_bytes: u64 = 0,
     unique_buf: [constants.NUM_EXPERTS]u16 = undefined,
     seen_epoch: [constants.NUM_EXPERTS]u64 = @splat(0),
@@ -1210,8 +1247,8 @@ pub const Engine = struct {
         s_plan.reserveDefault(B_MAX * q_local * 2); // attn_out
         s_plan.reserveDefault(B_MAX * H * 2); // branch_buf
         s_plan.reserveDefault(B_MAX * H * 4); // branch_buf_f32
-        s_plan.reserveDefault(8 * MAX_DECODE_SPLITS * hq_local * constants.HEAD_DIM * 4); // decode_partial_o
-        s_plan.reserveDefault(8 * MAX_DECODE_SPLITS * hq_local * 8); // decode_partial_ml
+        s_plan.reserveDefault(16 * MAX_DECODE_SPLITS * hq_local * constants.HEAD_DIM * 4); // decode_partial_o
+        s_plan.reserveDefault(16 * MAX_DECODE_SPLITS * hq_local * 8); // decode_partial_ml
         s_plan.reserveDefault(B_MAX * E * 4); // router_logits
         s_plan.reserveDefault(B_MAX * KTOP * 4); // expert_inds
         s_plan.reserveDefault(B_MAX * KTOP * 4); // expert_weights
@@ -1231,10 +1268,10 @@ pub const Engine = struct {
         s_plan.reserveDefault(MAX_EVAL_BATCH * H * 2); // eval_hidden_bf16
         s_plan.reserveDefault(MAX_EVAL_BATCH * v_local * 4); // lm_logits_local
         s_plan.reserveDefault(MAX_EVAL_BATCH * @sizeOf(kernels_mod.LocalTopKOutput)); // topk_local
-        s_plan.reserveDefault(8 * H * 2); // lookahead_norm_buf
-        s_plan.reserveDefault(8 * E * 4); // lookahead_logits
-        s_plan.reserveDefault(8 * KTOP * 4); // lookahead_inds
-        s_plan.reserveDefault(8 * KTOP * 4); // lookahead_weights
+        s_plan.reserveDefault(16 * H * 2); // lookahead_norm_buf
+        s_plan.reserveDefault(16 * E * 4); // lookahead_logits
+        s_plan.reserveDefault(16 * KTOP * 4); // lookahead_inds
+        s_plan.reserveDefault(16 * KTOP * 4); // lookahead_weights
         s_plan.reserveDefault(B_MAX * H * 2); // embed_stage
         s_plan.reserveDefault(64); // dummy_zero
 
@@ -1256,8 +1293,8 @@ pub const Engine = struct {
             .attn_out = s_arena.allocDefault(B_MAX * q_local * 2),
             .branch_buf = s_arena.allocDefault(B_MAX * H * 2),
             .branch_buf_f32 = s_arena.allocDefault(B_MAX * H * 4),
-            .decode_partial_o = s_arena.allocDefault(8 * MAX_DECODE_SPLITS * hq_local * constants.HEAD_DIM * 4),
-            .decode_partial_ml = s_arena.allocDefault(8 * MAX_DECODE_SPLITS * hq_local * 8),
+            .decode_partial_o = s_arena.allocDefault(16 * MAX_DECODE_SPLITS * hq_local * constants.HEAD_DIM * 4),
+            .decode_partial_ml = s_arena.allocDefault(16 * MAX_DECODE_SPLITS * hq_local * 8),
             .router_logits = s_arena.allocDefault(B_MAX * E * 4),
             .expert_inds = s_arena.allocDefault(B_MAX * KTOP * 4),
             .expert_weights = s_arena.allocDefault(B_MAX * KTOP * 4),
@@ -1277,10 +1314,10 @@ pub const Engine = struct {
             .eval_hidden_bf16 = s_arena.allocDefault(MAX_EVAL_BATCH * H * 2),
             .lm_logits_local = s_arena.allocDefault(MAX_EVAL_BATCH * v_local * 4),
             .topk_local = s_arena.allocDefault(MAX_EVAL_BATCH * @sizeOf(kernels_mod.LocalTopKOutput)),
-            .lookahead_norm_buf = s_arena.allocDefault(8 * H * 2),
-            .lookahead_logits = s_arena.allocDefault(8 * E * 4),
-            .lookahead_inds = s_arena.allocDefault(8 * KTOP * 4),
-            .lookahead_weights = s_arena.allocDefault(8 * KTOP * 4),
+            .lookahead_norm_buf = s_arena.allocDefault(16 * H * 2),
+            .lookahead_logits = s_arena.allocDefault(16 * E * 4),
+            .lookahead_inds = s_arena.allocDefault(16 * KTOP * 4),
+            .lookahead_weights = s_arena.allocDefault(16 * KTOP * 4),
             .embed_stage = s_arena.allocDefault(B_MAX * H * 2),
             .dummy_zero = s_arena.allocDefault(64),
         };
@@ -1304,6 +1341,10 @@ pub const Engine = struct {
             sp_init.bayes_pruner = cfg.bayes_pruner;
             sp_init.adaptive_slot_thresh = cfg.adaptive_slot_thresh;
             sp_init.adaptive_cum_thresh = cfg.adaptive_cum_thresh;
+            sp_init.spec_tree = cfg.spec_tree;
+            sp_init.tree_max_nodes = cfg.tree_max_nodes;
+            sp_init.tree_cum_thresh = cfg.tree_cum_thresh;
+            sp_init.prompt_lookup = cfg.prompt_lookup;
             spec_opt = sp_init;
         }
         errdefer if (spec_opt) |*sp| sp.deinit(&ctx);
@@ -1803,13 +1844,16 @@ pub const Engine = struct {
                 .use_rope = use_rope_u32,
                 .is_sliding = is_sliding_u32,
                 .kv_mode = kv_mode_u32,
+                .tree_mode = if (self.active_tree_mode and B <= 16) 1 else 0,
+                .tree_depths = self.active_tree_depths,
             },
         );
         self.ctx.barrier();
 
         // 3. FlashAttention (decode vs prefill) + o_norm + sigmoid(gate)
-        // Use flash_decode_gqa_gate for B <= 8 so speculative verify blocks (B=2..8) are 100% bit-exact with B=1!
-        if (B <= 8) {
+        // Use flash_decode_gqa_gate for B <= 8, tree verify, or linear spec verify (B <= 16)
+        // so prefill B = 9..16 stays bit-identical to baseline flash_prefill_gqa_gate!
+        if (B <= 8 or self.active_tree_mode or (B <= 16 and self.active_spec_verify)) {
             const eff_len: u32 = if (is_full) (pos + B) else @min(pos + B, constants.SLIDING_WINDOW);
             const num_splits: u32 = if (eff_len >= 16384) @min(@as(u32, MAX_DECODE_SPLITS), (eff_len + 2047) / 2048) else 1;
             self.ks.dispatchFlashDecodeGqaGate(
@@ -1834,6 +1878,9 @@ pub const Engine = struct {
                     .num_splits = num_splits,
                     .gate_row_stride = QKVG,
                     .gate_col_offset = gate_col_off,
+                    .tree_mode = if (self.active_tree_mode) 1 else 0,
+                    .tree_depths = self.active_tree_depths,
+                    .tree_masks = self.active_tree_masks,
                 },
             );
         } else {
@@ -1981,12 +2028,29 @@ pub const Engine = struct {
         const KTOP: u32 = constants.TOP_K;
         const start_pos = self.kv_pos;
 
+        const G_CAP: usize = @min(T, 8192);
         var h_plan = BudgetPlan.init(arena_mod.DEFAULT_SLAB_BYTES);
-        h_plan.reserveDefault(T * H * 4);
+        h_plan.reserveDefault(T * H * 4); // h_all
+        h_plan.reserveDefault(G_CAP * H * 4); // g_hidden_b
+        h_plan.reserveDefault(G_CAP * MH * 2); // g_moe_pre_norm
+        h_plan.reserveDefault(G_CAP * KTOP * 4); // g_expert_inds
+        h_plan.reserveDefault(G_CAP * KTOP * 4); // g_expert_weights
+        h_plan.reserveDefault(G_CAP * KTOP * 4); // g_sorted_routes
+        h_plan.reserveDefault(G_CAP * KTOP * MI * 2); // g_moe_mid
+        h_plan.reserveDefault(G_CAP * KTOP * MH * 2); // g_moe_down
+        h_plan.reserveDefault(G_CAP * MH * 2); // g_moe_combined
         var h_arena = try GpuArena.initFromPlan(&self.ctx, &h_plan);
         defer h_arena.deinit(&self.ctx);
         try h_arena.commit(&self.ctx);
         const h_all = h_arena.allocDefault(T * H * 4);
+        const g_hidden_b = h_arena.allocDefault(G_CAP * H * 4);
+        const g_moe_pre_norm = h_arena.allocDefault(G_CAP * MH * 2);
+        const g_expert_inds = h_arena.allocDefault(G_CAP * KTOP * 4);
+        const g_expert_weights = h_arena.allocDefault(G_CAP * KTOP * 4);
+        const g_sorted_routes = h_arena.allocDefault(G_CAP * KTOP * 4);
+        const g_moe_mid = h_arena.allocDefault(G_CAP * KTOP * MI * 2);
+        const g_moe_down = h_arena.allocDefault(G_CAP * KTOP * MH * 2);
+        const g_moe_combined = h_arena.allocDefault(G_CAP * MH * 2);
 
         // 1. Initial Embedding + weightless RMSNorm(1e-5) for all T tokens
         var off: usize = 0;
@@ -2018,123 +2082,130 @@ pub const Engine = struct {
             try r.barrier();
         }
 
-        // 2. Layer outer loop -> Chunk inner loop
+        // 2. Layer outer loop -> Super-Chunk Cold-Expert Amortization (G <= 4096 tokens share ONE NVMe cold wave!)
         const t_all = nowNs();
         for (0..self.cfg.num_layers) |l| {
             const lw = &self.weights.layers[l];
             var layer_pinned: [constants.NUM_EXPERTS]bool = @splat(false);
             defer self.unpinLayerMask(l, &layer_pinned);
 
-            off = 0;
-            while (off < T) {
-                const B = @min(self.cfg.prefill_chunk, T - off);
-                const B_u32: u32 = @intCast(B);
-                const pos_u32: u32 = @intCast(start_pos + off);
-                const h_slice_gpu = h_all.gpu_addr + @as(u64, off) * @as(u64, H) * 4;
+            var g0: usize = 0;
+            while (g0 < T) {
+                const G = @min(G_CAP, T - g0);
+                const G_u32: u32 = @intCast(G);
 
-                // Attn
-                self.ks.rotateArgTable();
-                try self.ctx.cmdBegin();
-                try self.ctx.encBegin();
-                self.ks.dispatchRmsNormF32ToBf16(
-                    &self.ctx,
-                    h_slice_gpu,
-                    lw.input_layernorm.gpu_addr,
-                    self.scratch.norm_buf.gpu_addr,
-                    B_u32,
-                    H,
-                    constants.RMS_NORM_EPS,
-                );
-                self.ctx.barrier();
-                self.encodeAttention(l, B_u32, pos_u32);
-                self.ctx.encEnd();
-                try self.ctx.submitAndWaitFast();
+                // Phase A: Attention + Post-Attn Norm + Router + Pre-Expert across G tokens in prefill_chunk sub-chunks
+                var sub: usize = 0;
+                while (sub < G) {
+                    const B = @min(self.cfg.prefill_chunk, G - sub);
+                    const B_u32: u32 = @intCast(B);
+                    const pos_u32: u32 = @intCast(start_pos + g0 + sub);
+                    const h_slice_gpu = h_all.gpu_addr + @as(u64, g0 + sub) * @as(u64, H) * 4;
+                    const hb_slice_gpu = g_hidden_b.gpu_addr + @as(u64, sub) * @as(u64, H) * 4;
+                    const inds_slice_gpu = g_expert_inds.gpu_addr + @as(u64, sub) * @as(u64, KTOP) * 4;
+                    const wts_slice_gpu = g_expert_weights.gpu_addr + @as(u64, sub) * @as(u64, KTOP) * 4;
+                    const mpre_slice_gpu = g_moe_pre_norm.gpu_addr + @as(u64, sub) * @as(u64, MH) * 2;
 
-                if (self.rdma) |*r| {
-                    const br_f32_ptr = self.scratch.branch_buf_f32.asSlice(f32).ptr;
-                    try r.allReduceSumF32(br_f32_ptr, br_f32_ptr, B * H);
-                }
-
-                // Fused FP32->BF16 Post-attn norm_add_norm + Router + Pre-expert
-                self.ks.rotateArgTable();
-                try self.ctx.cmdBegin();
-                try self.ctx.encBegin();
-                self.ks.dispatchNormAddNorm(
-                    &self.ctx,
-                    self.scratch.branch_buf_f32.gpu_addr,
-                    h_slice_gpu,
-                    lw.add_attn_alpha.gpu_addr,
-                    lw.add_attn_beta.gpu_addr,
-                    self.scratch.dummy_zero.gpu_addr,
-                    lw.pre_feedforward_layernorm.gpu_addr,
-                    self.scratch.hidden_b.gpu_addr,
-                    self.scratch.norm_buf.gpu_addr,
-                    .{ .B = B_u32, .D = H, .flags = 6 },
-                );
-                self.ctx.barrier();
-
-                self.ks.dispatchRouterGemvF32(
-                    &self.ctx,
-                    self.scratch.norm_buf.gpu_addr,
-                    lw.router_weight.gpu_addr,
-                    self.scratch.router_logits.gpu_addr,
-                    B_u32,
-                    E,
-                    H,
-                );
-                self.dispatchDenseLinear(
-                    self.scratch.norm_buf.gpu_addr,
-                    lw.pre_expert_proj.gpu_addr,
-                    self.scratch.moe_pre_raw.gpu_addr,
-                    B_u32,
-                    MH,
-                    H,
-                );
-                self.ctx.barrier();
-
-                self.ks.dispatchExpertRouting(
-                    &self.ctx,
-                    self.scratch.router_logits.gpu_addr,
-                    lw.router_bias.gpu_addr,
-                    self.scratch.expert_inds.gpu_addr,
-                    self.scratch.expert_weights.gpu_addr,
-                    .{ .B = B_u32 },
-                );
-                self.ks.dispatchRmsNormBf16(
-                    &self.ctx,
-                    self.scratch.moe_pre_raw.gpu_addr,
-                    lw.pre_expert_norm.gpu_addr,
-                    self.scratch.moe_pre_norm.gpu_addr,
-                    B_u32,
-                    MH,
-                    constants.RMS_NORM_EPS,
-                );
-                if (B > 16) {
-                    self.ctx.barrier();
-                    self.ks.dispatchMoeBuildExpertBuckets(
+                    // Attn
+                    self.ks.rotateArgTable();
+                    try self.ctx.cmdBegin();
+                    try self.ctx.encBegin();
+                    self.ks.dispatchRmsNormF32ToBf16(
                         &self.ctx,
-                        self.scratch.expert_inds.gpu_addr,
-                        self.scratch.expert_offsets.gpu_addr,
-                        self.scratch.sorted_routes.gpu_addr,
-                        B_u32 * KTOP,
-                        E,
+                        h_slice_gpu,
+                        lw.input_layernorm.gpu_addr,
+                        self.scratch.norm_buf.gpu_addr,
+                        B_u32,
+                        H,
+                        constants.RMS_NORM_EPS,
                     );
-                }
-                self.ctx.encEnd();
-                try self.ctx.submitAndWaitFast();
+                    self.ctx.barrier();
+                    self.encodeAttention(l, B_u32, pos_u32);
+                    self.ctx.encEnd();
+                    try self.ctx.submitAndWaitFast();
 
-                // Stage local owned experts via TierBank + MoE Compute
-                const unique_owned = self.collectLocalExperts(B * KTOP);
+                    if (self.rdma) |*r| {
+                        const br_f32_ptr = self.scratch.branch_buf_f32.asSlice(f32).ptr;
+                        try r.allReduceSumF32(br_f32_ptr, br_f32_ptr, B * H);
+                    }
+
+                    // Fused FP32->BF16 Post-attn norm_add_norm + Router + Pre-expert
+                    self.ks.rotateArgTable();
+                    try self.ctx.cmdBegin();
+                    try self.ctx.encBegin();
+                    self.ks.dispatchNormAddNorm(
+                        &self.ctx,
+                        self.scratch.branch_buf_f32.gpu_addr,
+                        h_slice_gpu,
+                        lw.add_attn_alpha.gpu_addr,
+                        lw.add_attn_beta.gpu_addr,
+                        self.scratch.dummy_zero.gpu_addr,
+                        lw.pre_feedforward_layernorm.gpu_addr,
+                        hb_slice_gpu,
+                        self.scratch.norm_buf.gpu_addr,
+                        .{ .B = B_u32, .D = H, .flags = 6 },
+                    );
+                    self.ctx.barrier();
+
+                    self.ks.dispatchRouterGemvF32(
+                        &self.ctx,
+                        self.scratch.norm_buf.gpu_addr,
+                        lw.router_weight.gpu_addr,
+                        self.scratch.router_logits.gpu_addr,
+                        B_u32,
+                        E,
+                        H,
+                    );
+                    self.dispatchDenseLinear(
+                        self.scratch.norm_buf.gpu_addr,
+                        lw.pre_expert_proj.gpu_addr,
+                        self.scratch.moe_pre_raw.gpu_addr,
+                        B_u32,
+                        MH,
+                        H,
+                    );
+                    self.ctx.barrier();
+
+                    self.ks.dispatchExpertRouting(
+                        &self.ctx,
+                        self.scratch.router_logits.gpu_addr,
+                        lw.router_bias.gpu_addr,
+                        inds_slice_gpu,
+                        wts_slice_gpu,
+                        .{ .B = B_u32 },
+                    );
+                    self.ks.dispatchRmsNormBf16(
+                        &self.ctx,
+                        self.scratch.moe_pre_raw.gpu_addr,
+                        lw.pre_expert_norm.gpu_addr,
+                        mpre_slice_gpu,
+                        B_u32,
+                        MH,
+                        constants.RMS_NORM_EPS,
+                    );
+                    if (sub + B >= G and G > 16) {
+                        self.ctx.barrier();
+                        self.ks.dispatchMoeBuildExpertBuckets(
+                            &self.ctx,
+                            g_expert_inds.gpu_addr,
+                            self.scratch.expert_offsets.gpu_addr,
+                            g_sorted_routes.gpu_addr,
+                            G_u32 * KTOP,
+                            E,
+                        );
+                    }
+                    self.ctx.encEnd();
+                    try self.ctx.submitAndWaitFast();
+                    sub += B;
+                }
+
+                // Phase B: Unified MoE across ALL G tokens — each cold expert is streamed from NVMe ONCE!
+                const unique_owned = self.collectLocalExpertsFromSlice(g_expert_inds.asConstSlice(u32)[0 .. G * KTOP]);
                 defer self.bank.releaseConveyorPins();
 
                 if (unique_owned.len == 0) {
-                    @memset(self.scratch.moe_combined.asSlice(u16)[0 .. B * MH], 0);
-                } else if (B > 16 and self.cfg.zip11 and self.cfg.overlap_moe and self.bank.conveyor_slots.len >= 4) {
-                    // Double-Buffered Pipelined Prefill:
-                    // 1. Overlaps Warm Tier-1 GPU compute with Cold Wave 0 16-thread NVMe reads!
-                    // 2. Streams Cold Waves in chunks of `k_wave = conveyor_slots / 2` (never overflowing Conveyor,
-                    //    ZERO single-threaded fallback, ZERO Tier-1 evictions during prefill!), overlapping
-                    //    Cold Wave k GPU with Cold Wave k+1 16-thread NVMe reads!
+                    @memset(g_moe_combined.asSlice(u16)[0 .. G * MH], 0);
+                } else if (G > 16 and self.cfg.zip11 and self.cfg.overlap_moe and self.bank.conveyor_slots.len >= 4) {
                     const ptr_all = self.scratch.expert_ptrs.asSlice(kernels_mod.ExpertAddrEntry);
                     const ptr_warm = self.scratch.expert_ptrs_warm.asSlice(kernels_mod.ExpertAddrEntry);
                     const ptr_cold = self.scratch.expert_ptrs_cold.asSlice(kernels_mod.ExpertAddrEntry);
@@ -2158,11 +2229,13 @@ pub const Engine = struct {
                             n_miss += 1;
                         }
                     }
+                    if (n_miss > 1) {
+                        std.mem.sort(u16, miss_list[0..n_miss], {}, std.sort.asc(u16));
+                    }
 
                     const k_wave: usize = @max(@as(usize, 1), self.bank.conveyor_slots.len / 2);
                     var prev_ticket: u64 = 0;
 
-                    // Kick Cold Wave 0 async BEFORE launching Warm GPU!
                     if (n_miss > 0) {
                         const w0_end = @min(n_miss, k_wave);
                         self.bank.stageWaveAsync(layer_u16, miss_list[0..w0_end], true);
@@ -2174,34 +2247,34 @@ pub const Engine = struct {
                         try self.ctx.encBegin();
                         self.ks.dispatchMoeEpPrefillGateUpSwigluZip11(
                             &self.ctx,
-                            self.scratch.moe_pre_norm.gpu_addr,
+                            g_moe_pre_norm.gpu_addr,
                             self.scratch.expert_offsets.gpu_addr,
-                            self.scratch.sorted_routes.gpu_addr,
+                            g_sorted_routes.gpu_addr,
                             self.scratch.expert_ptrs_warm.gpu_addr,
-                            self.scratch.moe_mid.gpu_addr,
-                            .{ .B = B_u32, .N = MI, .K = MH },
+                            g_moe_mid.gpu_addr,
+                            .{ .B = G_u32, .N = MI, .K = MH },
                         );
                         self.ctx.barrier();
                         self.ks.dispatchMoeEpPrefillDownZip11(
                             &self.ctx,
-                            self.scratch.moe_mid.gpu_addr,
+                            g_moe_mid.gpu_addr,
                             self.scratch.expert_offsets.gpu_addr,
-                            self.scratch.sorted_routes.gpu_addr,
+                            g_sorted_routes.gpu_addr,
                             self.scratch.expert_ptrs_warm.gpu_addr,
-                            self.scratch.moe_down.gpu_addr,
-                            .{ .B = B_u32, .N = MH, .K = MI },
+                            g_moe_down.gpu_addr,
+                            .{ .B = G_u32, .N = MH, .K = MI },
                         );
                         if (n_miss == 0) {
                             self.ctx.barrier();
                             self.ks.dispatchMoeEpPostExpertNormCombine(
                                 &self.ctx,
-                                self.scratch.moe_down.gpu_addr,
-                                self.scratch.expert_inds.gpu_addr,
-                                self.scratch.expert_weights.gpu_addr,
+                                g_moe_down.gpu_addr,
+                                g_expert_inds.gpu_addr,
+                                g_expert_weights.gpu_addr,
                                 lw.post_expert_norm.gpu_addr,
                                 self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_combined.gpu_addr,
-                                .{ .B = B_u32 },
+                                g_moe_combined.gpu_addr,
+                                .{ .B = G_u32 },
                             );
                             self.ctx.encEnd();
                             try self.ctx.submitAndWaitFast();
@@ -2226,14 +2299,12 @@ pub const Engine = struct {
                             wave_entries[wi] = .{ .gate_up_addr = ep.gate_up_gpu, .down_addr = ep.down_gpu };
                         }
 
-                        // Wait for previous GPU wave (warm or prior cold wave) before reusing ptr_cold & conveyor slots
                         if (prev_ticket != 0) {
                             try self.ctx.waitTicket(prev_ticket);
                             prev_ticket = 0;
                         }
                         self.bank.releaseConveyorPinsExcept(layer_u16, cur_wave);
 
-                        // Kick NEXT cold wave into the just-freed half of the Conveyor BEFORE launching cur_wave GPU!
                         const is_last = (w1 >= n_miss);
                         if (!is_last) {
                             const w2 = @min(n_miss, w1 + k_wave);
@@ -2251,34 +2322,34 @@ pub const Engine = struct {
                         try self.ctx.encBegin();
                         self.ks.dispatchMoeEpPrefillGateUpSwigluZip11(
                             &self.ctx,
-                            self.scratch.moe_pre_norm.gpu_addr,
+                            g_moe_pre_norm.gpu_addr,
                             self.scratch.expert_offsets.gpu_addr,
-                            self.scratch.sorted_routes.gpu_addr,
+                            g_sorted_routes.gpu_addr,
                             self.scratch.expert_ptrs_cold.gpu_addr,
-                            self.scratch.moe_mid.gpu_addr,
-                            .{ .B = B_u32, .N = MI, .K = MH },
+                            g_moe_mid.gpu_addr,
+                            .{ .B = G_u32, .N = MI, .K = MH },
                         );
                         self.ctx.barrier();
                         self.ks.dispatchMoeEpPrefillDownZip11(
                             &self.ctx,
-                            self.scratch.moe_mid.gpu_addr,
+                            g_moe_mid.gpu_addr,
                             self.scratch.expert_offsets.gpu_addr,
-                            self.scratch.sorted_routes.gpu_addr,
+                            g_sorted_routes.gpu_addr,
                             self.scratch.expert_ptrs_cold.gpu_addr,
-                            self.scratch.moe_down.gpu_addr,
-                            .{ .B = B_u32, .N = MH, .K = MI },
+                            g_moe_down.gpu_addr,
+                            .{ .B = G_u32, .N = MH, .K = MI },
                         );
                         if (is_last) {
                             self.ctx.barrier();
                             self.ks.dispatchMoeEpPostExpertNormCombine(
                                 &self.ctx,
-                                self.scratch.moe_down.gpu_addr,
-                                self.scratch.expert_inds.gpu_addr,
-                                self.scratch.expert_weights.gpu_addr,
+                                g_moe_down.gpu_addr,
+                                g_expert_inds.gpu_addr,
+                                g_expert_weights.gpu_addr,
                                 lw.post_expert_norm.gpu_addr,
                                 self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_combined.gpu_addr,
-                                .{ .B = B_u32 },
+                                g_moe_combined.gpu_addr,
+                                .{ .B = G_u32 },
                             );
                             self.ctx.encEnd();
                             try self.ctx.submitAndWaitFast();
@@ -2290,240 +2361,106 @@ pub const Engine = struct {
                     }
                     self.bank.releaseConveyorPins();
                 } else {
-                    try self.stageOwnedExperts(l, unique_owned, &layer_pinned, B >= 16);
+                    try self.stageOwnedExperts(l, unique_owned, &layer_pinned, G >= 16);
                     self.ks.rotateArgTable();
                     try self.ctx.cmdBegin();
                     try self.ctx.encBegin();
-                    if (B <= 16) {
+                    if (G <= 16) {
                         if (self.cfg.zip10) {
-                            self.ks.dispatchMoeEpGateUpSwigluZip10(
-                                &self.ctx,
-                                self.scratch.moe_pre_norm.gpu_addr,
-                                self.scratch.expert_inds.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_mid.gpu_addr,
-                                B_u32,
-                                MI,
-                                MH,
-                                KTOP,
-                            );
+                            self.ks.dispatchMoeEpGateUpSwigluZip10(&self.ctx, g_moe_pre_norm.gpu_addr, g_expert_inds.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_mid.gpu_addr, G_u32, MI, MH, KTOP);
                             self.ctx.barrier();
-                            self.ks.dispatchMoeEpDownZip10(
-                                &self.ctx,
-                                self.scratch.moe_mid.gpu_addr,
-                                self.scratch.expert_inds.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_down.gpu_addr,
-                                B_u32,
-                                MH,
-                                MI,
-                                KTOP,
-                            );
+                            self.ks.dispatchMoeEpDownZip10(&self.ctx, g_moe_mid.gpu_addr, g_expert_inds.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_down.gpu_addr, G_u32, MH, MI, KTOP);
                         } else if (self.cfg.zip11) {
-                            self.ks.dispatchMoeEpGateUpSwigluZip11(
-                                &self.ctx,
-                                self.scratch.moe_pre_norm.gpu_addr,
-                                self.scratch.expert_inds.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_mid.gpu_addr,
-                                B_u32,
-                                MI,
-                                MH,
-                                KTOP,
-                            );
+                            self.ks.dispatchMoeEpGateUpSwigluZip11(&self.ctx, g_moe_pre_norm.gpu_addr, g_expert_inds.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_mid.gpu_addr, G_u32, MI, MH, KTOP);
                             self.ctx.barrier();
-                            self.ks.dispatchMoeEpDownZip11(
-                                &self.ctx,
-                                self.scratch.moe_mid.gpu_addr,
-                                self.scratch.expert_inds.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_down.gpu_addr,
-                                B_u32,
-                                MH,
-                                MI,
-                                KTOP,
-                            );
+                            self.ks.dispatchMoeEpDownZip11(&self.ctx, g_moe_mid.gpu_addr, g_expert_inds.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_down.gpu_addr, G_u32, MH, MI, KTOP);
                         } else if (self.cfg.zip12) {
-                            self.ks.dispatchMoeEpGateUpSwigluZip12(
-                                &self.ctx,
-                                self.scratch.moe_pre_norm.gpu_addr,
-                                self.scratch.expert_inds.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_mid.gpu_addr,
-                                B_u32,
-                                MI,
-                                MH,
-                                KTOP,
-                            );
+                            self.ks.dispatchMoeEpGateUpSwigluZip12(&self.ctx, g_moe_pre_norm.gpu_addr, g_expert_inds.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_mid.gpu_addr, G_u32, MI, MH, KTOP);
                             self.ctx.barrier();
-                            self.ks.dispatchMoeEpDownZip12(
-                                &self.ctx,
-                                self.scratch.moe_mid.gpu_addr,
-                                self.scratch.expert_inds.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_down.gpu_addr,
-                                B_u32,
-                                MH,
-                                MI,
-                                KTOP,
-                            );
+                            self.ks.dispatchMoeEpDownZip12(&self.ctx, g_moe_mid.gpu_addr, g_expert_inds.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_down.gpu_addr, G_u32, MH, MI, KTOP);
                         } else {
-                            self.ks.dispatchMoeEpGateUpSwigluBf16(
-                                &self.ctx,
-                                self.scratch.moe_pre_norm.gpu_addr,
-                                self.scratch.expert_inds.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_mid.gpu_addr,
-                                B_u32,
-                                MI,
-                                MH,
-                                KTOP,
-                            );
+                            self.ks.dispatchMoeEpGateUpSwigluBf16(&self.ctx, g_moe_pre_norm.gpu_addr, g_expert_inds.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_mid.gpu_addr, G_u32, MI, MH, KTOP);
                             self.ctx.barrier();
-                            self.ks.dispatchMoeEpDownBf16(
-                                &self.ctx,
-                                self.scratch.moe_mid.gpu_addr,
-                                self.scratch.expert_inds.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_down.gpu_addr,
-                                B_u32,
-                                MH,
-                                MI,
-                                KTOP,
-                            );
+                            self.ks.dispatchMoeEpDownBf16(&self.ctx, g_moe_mid.gpu_addr, g_expert_inds.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_down.gpu_addr, G_u32, MH, MI, KTOP);
                         }
                     } else {
                         if (self.cfg.zip10) {
-                            self.ks.dispatchMoeEpPrefillGateUpSwigluZip10(
-                                &self.ctx,
-                                self.scratch.moe_pre_norm.gpu_addr,
-                                self.scratch.expert_offsets.gpu_addr,
-                                self.scratch.sorted_routes.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_mid.gpu_addr,
-                                .{ .B = B_u32, .N = MI, .K = MH },
-                            );
+                            self.ks.dispatchMoeEpPrefillGateUpSwigluZip10(&self.ctx, g_moe_pre_norm.gpu_addr, self.scratch.expert_offsets.gpu_addr, g_sorted_routes.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_mid.gpu_addr, .{ .B = G_u32, .N = MI, .K = MH });
                             self.ctx.barrier();
-                            self.ks.dispatchMoeEpPrefillDownZip10(
-                                &self.ctx,
-                                self.scratch.moe_mid.gpu_addr,
-                                self.scratch.expert_offsets.gpu_addr,
-                                self.scratch.sorted_routes.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_down.gpu_addr,
-                                .{ .B = B_u32, .N = MH, .K = MI },
-                            );
+                            self.ks.dispatchMoeEpPrefillDownZip10(&self.ctx, g_moe_mid.gpu_addr, self.scratch.expert_offsets.gpu_addr, g_sorted_routes.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_down.gpu_addr, .{ .B = G_u32, .N = MH, .K = MI });
                         } else if (self.cfg.zip11) {
-                            self.ks.dispatchMoeEpPrefillGateUpSwigluZip11(
-                                &self.ctx,
-                                self.scratch.moe_pre_norm.gpu_addr,
-                                self.scratch.expert_offsets.gpu_addr,
-                                self.scratch.sorted_routes.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_mid.gpu_addr,
-                                .{ .B = B_u32, .N = MI, .K = MH },
-                            );
+                            self.ks.dispatchMoeEpPrefillGateUpSwigluZip11(&self.ctx, g_moe_pre_norm.gpu_addr, self.scratch.expert_offsets.gpu_addr, g_sorted_routes.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_mid.gpu_addr, .{ .B = G_u32, .N = MI, .K = MH });
                             self.ctx.barrier();
-                            self.ks.dispatchMoeEpPrefillDownZip11(
-                                &self.ctx,
-                                self.scratch.moe_mid.gpu_addr,
-                                self.scratch.expert_offsets.gpu_addr,
-                                self.scratch.sorted_routes.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_down.gpu_addr,
-                                .{ .B = B_u32, .N = MH, .K = MI },
-                            );
+                            self.ks.dispatchMoeEpPrefillDownZip11(&self.ctx, g_moe_mid.gpu_addr, self.scratch.expert_offsets.gpu_addr, g_sorted_routes.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_down.gpu_addr, .{ .B = G_u32, .N = MH, .K = MI });
                         } else if (self.cfg.zip12) {
-                            self.ks.dispatchMoeEpPrefillGateUpSwigluZip12(
-                                &self.ctx,
-                                self.scratch.moe_pre_norm.gpu_addr,
-                                self.scratch.expert_offsets.gpu_addr,
-                                self.scratch.sorted_routes.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_mid.gpu_addr,
-                                .{ .B = B_u32, .N = MI, .K = MH },
-                            );
+                            self.ks.dispatchMoeEpPrefillGateUpSwigluZip12(&self.ctx, g_moe_pre_norm.gpu_addr, self.scratch.expert_offsets.gpu_addr, g_sorted_routes.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_mid.gpu_addr, .{ .B = G_u32, .N = MI, .K = MH });
                             self.ctx.barrier();
-                            self.ks.dispatchMoeEpPrefillDownZip12(
-                                &self.ctx,
-                                self.scratch.moe_mid.gpu_addr,
-                                self.scratch.expert_offsets.gpu_addr,
-                                self.scratch.sorted_routes.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_down.gpu_addr,
-                                .{ .B = B_u32, .N = MH, .K = MI },
-                            );
+                            self.ks.dispatchMoeEpPrefillDownZip12(&self.ctx, g_moe_mid.gpu_addr, self.scratch.expert_offsets.gpu_addr, g_sorted_routes.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_down.gpu_addr, .{ .B = G_u32, .N = MH, .K = MI });
                         } else {
-                            self.ks.dispatchMoeEpPrefillGateUpSwigluBf16(
-                                &self.ctx,
-                                self.scratch.moe_pre_norm.gpu_addr,
-                                self.scratch.expert_offsets.gpu_addr,
-                                self.scratch.sorted_routes.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_mid.gpu_addr,
-                                .{ .B = B_u32, .N = MI, .K = MH },
-                            );
+                            self.ks.dispatchMoeEpPrefillGateUpSwigluBf16(&self.ctx, g_moe_pre_norm.gpu_addr, self.scratch.expert_offsets.gpu_addr, g_sorted_routes.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_mid.gpu_addr, .{ .B = G_u32, .N = MI, .K = MH });
                             self.ctx.barrier();
-                            self.ks.dispatchMoeEpPrefillDownBf16(
-                                &self.ctx,
-                                self.scratch.moe_mid.gpu_addr,
-                                self.scratch.expert_offsets.gpu_addr,
-                                self.scratch.sorted_routes.gpu_addr,
-                                self.scratch.expert_ptrs.gpu_addr,
-                                self.scratch.moe_down.gpu_addr,
-                                .{ .B = B_u32, .N = MH, .K = MI },
-                            );
+                            self.ks.dispatchMoeEpPrefillDownBf16(&self.ctx, g_moe_mid.gpu_addr, self.scratch.expert_offsets.gpu_addr, g_sorted_routes.gpu_addr, self.scratch.expert_ptrs.gpu_addr, g_moe_down.gpu_addr, .{ .B = G_u32, .N = MH, .K = MI });
                         }
                     }
                     self.ctx.barrier();
                     self.ks.dispatchMoeEpPostExpertNormCombine(
                         &self.ctx,
-                        self.scratch.moe_down.gpu_addr,
-                        self.scratch.expert_inds.gpu_addr,
-                        self.scratch.expert_weights.gpu_addr,
+                        g_moe_down.gpu_addr,
+                        g_expert_inds.gpu_addr,
+                        g_expert_weights.gpu_addr,
                         lw.post_expert_norm.gpu_addr,
                         self.scratch.expert_ptrs.gpu_addr,
-                        self.scratch.moe_combined.gpu_addr,
-                        .{ .B = B_u32 },
+                        g_moe_combined.gpu_addr,
+                        .{ .B = G_u32 },
                     );
                     self.ctx.encEnd();
                     try self.ctx.submitAndWaitFast();
                 }
 
                 if (self.rdma) |*r| {
-                    const mc_ptr = self.scratch.moe_combined.asSlice(u16).ptr;
-                    try r.allReduceSumBf16(mc_ptr, mc_ptr, B * MH);
+                    const mc_ptr = g_moe_combined.asSlice(u16).ptr;
+                    try r.allReduceSumBf16(mc_ptr, mc_ptr, G * MH);
                 }
 
-                // Post-expert proj + Post-FFN InputScaledRMSNorm -> write back to h_all[off..off+B]
-                self.ks.rotateArgTable();
-                try self.ctx.cmdBegin();
-                try self.ctx.encBegin();
-                self.dispatchDenseLinear(
-                    self.scratch.moe_combined.gpu_addr,
-                    lw.post_expert_proj.gpu_addr,
-                    self.scratch.branch_buf.gpu_addr,
-                    B_u32,
-                    H,
-                    MH,
-                );
-                self.ctx.barrier();
-                self.ks.dispatchNormAddNorm(
-                    &self.ctx,
-                    self.scratch.branch_buf.gpu_addr,
-                    self.scratch.hidden_b.gpu_addr,
-                    lw.add_ffn_alpha.gpu_addr,
-                    lw.add_ffn_beta.gpu_addr,
-                    lw.post_feedforward_layernorm.gpu_addr,
-                    self.scratch.dummy_zero.gpu_addr,
-                    h_slice_gpu,
-                    self.scratch.norm_buf.gpu_addr,
-                    .{ .B = B_u32, .D = H, .flags = 1 },
-                );
-                self.ctx.encEnd();
-                try self.ctx.submitAndWaitFast();
+                // Phase C: Post-expert proj + Post-FFN InputScaledRMSNorm -> write back to h_all[g0+sub .. g0+sub+B]
+                sub = 0;
+                while (sub < G) {
+                    const B = @min(self.cfg.prefill_chunk, G - sub);
+                    const B_u32: u32 = @intCast(B);
+                    const h_slice_gpu = h_all.gpu_addr + @as(u64, g0 + sub) * @as(u64, H) * 4;
+                    const hb_slice_gpu = g_hidden_b.gpu_addr + @as(u64, sub) * @as(u64, H) * 4;
+                    const mc_slice_gpu = g_moe_combined.gpu_addr + @as(u64, sub) * @as(u64, MH) * 2;
 
-                off += B;
+                    self.ks.rotateArgTable();
+                    try self.ctx.cmdBegin();
+                    try self.ctx.encBegin();
+                    self.dispatchDenseLinear(
+                        mc_slice_gpu,
+                        lw.post_expert_proj.gpu_addr,
+                        self.scratch.branch_buf.gpu_addr,
+                        B_u32,
+                        H,
+                        MH,
+                    );
+                    self.ctx.barrier();
+                    self.ks.dispatchNormAddNorm(
+                        &self.ctx,
+                        self.scratch.branch_buf.gpu_addr,
+                        hb_slice_gpu,
+                        lw.add_ffn_alpha.gpu_addr,
+                        lw.add_ffn_beta.gpu_addr,
+                        lw.post_feedforward_layernorm.gpu_addr,
+                        self.scratch.dummy_zero.gpu_addr,
+                        h_slice_gpu,
+                        self.scratch.norm_buf.gpu_addr,
+                        .{ .B = B_u32, .D = H, .flags = 1 },
+                    );
+                    self.ctx.encEnd();
+                    try self.ctx.submitAndWaitFast();
+                    sub += B;
+                }
+
+                g0 += G;
             }
 
             if (capture_taps) {
@@ -2868,12 +2805,13 @@ pub const Engine = struct {
     fn kickLookaheadPrefetch(self: *Engine, next_layer: usize, B: usize) void {
         const KTOP: usize = constants.TOP_K;
         const full_pred = self.scratch.lookahead_inds.asConstSlice(u32)[0 .. B * KTOP];
-        var topk_inds: [8 * constants.TOP_K]u32 = undefined;
+        var topk_inds: [16 * constants.TOP_K]u32 = undefined;
         var n_la: usize = 0;
         const k_la = @min(self.cfg.lookahead_topk, KTOP);
         if (k_la == 0) return;
-        for (0..B) |bi| {
-            for (0..k_la) |ki| {
+        // Priority-ordered (rank ki outer, token bi inner): Top-1 anchor/prefix experts start first!
+        for (0..k_la) |ki| {
+            for (0..B) |bi| {
                 topk_inds[n_la] = full_pred[bi * KTOP + ki];
                 n_la += 1;
             }
@@ -2988,7 +2926,7 @@ pub const Engine = struct {
             );
             self.ctx.barrier();
 
-            const do_lookahead = (B <= 8) and (l + 1 < self.cfg.num_layers);
+            const do_lookahead = (B <= 16) and (l + 1 < self.cfg.num_layers);
             self.ks.dispatchRouterGemvF32(
                 &self.ctx,
                 self.scratch.norm_buf.gpu_addr,
@@ -3127,6 +3065,10 @@ pub const Engine = struct {
                     }
                 }
 
+                if (n_miss > 1) {
+                    std.mem.sort(u16, miss_list[0..n_miss], {}, std.sort.asc(u16));
+                }
+
                 if (n_warm > 0 and n_miss > 0) {
                     const stream_through = (B >= 16);
                     // A. Kick off cold NVMe wave immediately on 16 I/O threads (urgent queue)
@@ -3188,6 +3130,7 @@ pub const Engine = struct {
                     if (n_miss > 0) {
                         const stream_through = (B >= 16);
                         self.bank.stageWaveAsync(layer_u16, miss_list[0..n_miss], stream_through);
+                        if (do_lookahead and self.cfg.prio_io) self.kickLookaheadPrefetch(l + 1, B);
                         for (miss_list[0..n_miss]) |eid| {
                             const ep = try self.bank.getOrStageWithPolicy(layer_u16, eid, stream_through);
                             if (ep.from_tier1) {
@@ -3200,7 +3143,7 @@ pub const Engine = struct {
                     }
                     const t_io1 = if (prof_on) nowNs() else 0;
                     if (prof_on) self.prof_moe_io_ns += (t_io1 -| t_io0);
-                    if (do_lookahead) self.kickLookaheadPrefetch(l + 1, B);
+                    if (do_lookahead and !(n_miss > 0 and self.cfg.prio_io)) self.kickLookaheadPrefetch(l + 1, B);
                     self.ks.rotateArgTable();
                     try self.ctx.cmdBegin();
                     try self.ctx.encBegin();
@@ -3397,12 +3340,16 @@ pub const Engine = struct {
     }
 
     fn broadcastChunkOpts(self: *Engine, tokens: []const u32, save_items: []const EvalSaveItem, capture_taps: bool) !void {
+        return self.broadcastChunkOptsEx(tokens, save_items, capture_taps, false);
+    }
+
+    fn broadcastChunkOptsEx(self: *Engine, tokens: []const u32, save_items: []const EvalSaveItem, capture_taps: bool, is_spec_verify: bool) !void {
         if (self.rdma) |*r| {
             var hdr = CtrlHeader{
                 .op = @intFromEnum(CtrlOp.forward_chunk),
                 .arg0 = @intCast(tokens.len),
                 .arg1 = @intCast(save_items.len),
-                .arg2 = if (capture_taps) 1 else 0,
+                .arg2 = (if (capture_taps) @as(u32, 1) else 0) | (if (is_spec_verify) @as(u32, 2) else 0),
             };
             try r.ctrlBroadcast(std.mem.asBytes(&hdr), @sizeOf(CtrlHeader));
             try r.ctrlBroadcast(@constCast(std.mem.sliceAsBytes(tokens)).ptr, tokens.len * @sizeOf(u32));
@@ -3410,7 +3357,92 @@ pub const Engine = struct {
                 try r.ctrlBroadcast(@constCast(std.mem.sliceAsBytes(save_items)).ptr, save_items.len * @sizeOf(EvalSaveItem));
             }
         }
+        self.active_spec_verify = is_spec_verify;
+        defer self.active_spec_verify = false;
         try self.forwardChunkLocal(tokens, save_items, null, capture_taps);
+    }
+
+    fn broadcastChunkTree(
+        self: *Engine,
+        tokens: []const u32,
+        save_items: []const EvalSaveItem,
+        depths: [16]u32,
+        masks: [16]u32,
+        capture_taps: bool,
+    ) !void {
+        var payload = TreeMaskPayload{ .depths = depths, .masks = masks };
+        if (self.rdma) |*r| {
+            var hdr = CtrlHeader{
+                .op = @intFromEnum(CtrlOp.forward_chunk_tree),
+                .arg0 = @intCast(tokens.len),
+                .arg1 = @intCast(save_items.len),
+                .arg2 = if (capture_taps) 1 else 0,
+            };
+            try r.ctrlBroadcast(std.mem.asBytes(&hdr), @sizeOf(CtrlHeader));
+            try r.ctrlBroadcast(std.mem.asBytes(&payload), @sizeOf(TreeMaskPayload));
+            try r.ctrlBroadcast(@constCast(std.mem.sliceAsBytes(tokens)).ptr, tokens.len * @sizeOf(u32));
+            if (save_items.len > 0) {
+                try r.ctrlBroadcast(@constCast(std.mem.sliceAsBytes(save_items)).ptr, save_items.len * @sizeOf(EvalSaveItem));
+            }
+        }
+        self.active_tree_mode = true;
+        self.active_tree_depths = depths;
+        self.active_tree_masks = masks;
+        defer self.active_tree_mode = false;
+        try self.forwardChunkLocal(tokens, save_items, null, capture_taps);
+    }
+
+    fn compactTreeKvLocal(self: *Engine, pos_before: usize, n_keep: usize, path: [16]u32) !void {
+        if (n_keep <= 1) return;
+        const HK_L: u32 = @intCast(self.hk_local);
+        const kv_mode_u32: u32 = @intFromEnum(self.kv.mode);
+        var layer_descs: [constants.NUM_LAYERS]kernels_mod.KvCompactLayerDesc = undefined;
+        for (0..self.cfg.num_layers) |l| {
+            const kvl = &self.kv.layers[l];
+            layer_descs[l] = .{
+                .k_addr = kvl.k_data.gpu_addr,
+                .v_addr = kvl.v_data.gpu_addr,
+                .k_scales_addr = kvl.k_scales.gpu_addr,
+                .v_scales_addr = kvl.v_scales.gpu_addr,
+                .kv_capacity = kvl.capacity,
+                .is_sliding = if (constants.isFullAttentionLayer(l)) 0 else 1,
+            };
+        }
+        self.ks.rotateArgTable();
+        try self.ctx.cmdBegin();
+        try self.ctx.encBegin();
+        self.ks.dispatchKvCompactTreePath(
+            &self.ctx,
+            layer_descs[0..self.cfg.num_layers],
+            .{
+                .HK = HK_L,
+                .num_layers = @intCast(self.cfg.num_layers),
+                .pos_before = @intCast(pos_before),
+                .kv_mode = kv_mode_u32,
+                .n_keep = @intCast(n_keep),
+                .path = path,
+            },
+        );
+        if (self.spec) |*sp| {
+            self.ctx.barrier();
+            sp.dk.dispatchTapCompactTreePath(&self.ctx, sp.tap_buf.gpu_addr, @intCast(n_keep), path);
+        }
+        self.ctx.encEnd();
+        try self.ctx.submitAndWaitFast();
+    }
+
+    fn broadcastCompactTreeKv(self: *Engine, pos_before: usize, n_keep: usize, path: [16]u32) !void {
+        var path_copy = path;
+        if (self.rdma) |*r| {
+            var hdr = CtrlHeader{
+                .op = @intFromEnum(CtrlOp.compact_tree_kv),
+                .arg0 = @intCast(pos_before),
+                .arg1 = @intCast(n_keep),
+            };
+            try r.ctrlBroadcast(std.mem.asBytes(&hdr), @sizeOf(CtrlHeader));
+            try r.ctrlBroadcast(std.mem.asBytes(&path_copy), @sizeOf([16]u32));
+        }
+        try self.compactTreeKvLocal(pos_before, n_keep, path);
     }
 
     fn broadcastChunkMedia(self: *Engine, tokens: []const u32, save_items: []const EvalSaveItem, media_embeds_bf16: []const u16, capture_taps: bool) !void {
@@ -3539,6 +3571,43 @@ pub const Engine = struct {
         );
     }
 
+    fn broadcastDraftProposeDFlash2Tree(
+        self: *Engine,
+        anchor_tok: u32,
+        max_depth: usize,
+        max_nodes_cap: usize,
+        temperature: f32,
+        rng: *SplitMix64,
+    ) !speculative.DraftTree {
+        const sp = &(self.spec orelse return .{});
+        if (self.rdma) |*r| {
+            var hdr = CtrlHeader{
+                .op = @intFromEnum(CtrlOp.draft_propose_dflash2),
+                .arg0 = anchor_tok,
+                .arg1 = @intCast(max_depth),
+                .arg2 = @bitCast(temperature),
+            };
+            try r.ctrlBroadcast(std.mem.asBytes(&hdr), @sizeOf(CtrlHeader));
+        }
+        const r_ptr: ?*rdma_mod.Rdma = if (self.rdma) |*r| r else null;
+        var draft_toks: [speculative.DFLASH2_BLOCK_SIZE]u32 = @splat(speculative.DFLASH2_MASK_TOKEN_ID);
+        draft_toks[0] = anchor_tok;
+        const emb_gpu = try self.prepareEmbeds(&draft_toks, null);
+        return sp.proposeDFlash2Tree(
+            &self.ctx,
+            &self.ks,
+            r_ptr,
+            emb_gpu,
+            self.weights.lm_head_local.gpu_addr,
+            self.cfg.offload_embed,
+            anchor_tok,
+            max_depth,
+            max_nodes_cap,
+            temperature,
+            rng,
+        );
+    }
+
     pub fn collectTelemetryReport(self: *Engine, ttft_ms: f64, prefill_tokens: u64, prefill_ms: f64, decode_tokens: u64, decode_ms: f64, wall_ms: f64) !TelemetryReport {
         const t0 = self.localRankTelemetry();
         var t1 = RankTelemetry{};
@@ -3614,6 +3683,10 @@ pub const Engine = struct {
             .spec_accept_pct = if (self.spec) |*sp| sp.stats.acceptPct() else 0.0,
             .spec_draft_ms = if (self.spec) |*sp| @as(f64, @floatFromInt(sp.stats.draft_ns)) / 1e6 else 0.0,
             .spec_verify_ms = if (self.spec) |*sp| @as(f64, @floatFromInt(sp.stats.verify_ns)) / 1e6 else 0.0,
+            .spec_tree_cycles = if (self.spec) |*sp| sp.stats.tree_cycles else 0,
+            .spec_tree_side_accepts = if (self.spec) |*sp| sp.stats.tree_side_accepts else 0,
+            .spec_lookup_cycles = if (self.spec) |*sp| sp.stats.lookup_cycles else 0,
+            .spec_lookup_accepted = if (self.spec) |*sp| sp.stats.lookup_accepted else 0,
             .prof_decode_calls = self.prof_decode_calls,
             .prof_rdma_o_ms = @as(f64, @floatFromInt(self.prof_rdma_o_ns)) / 1e6,
             .prof_cb1_ms = @as(f64, @floatFromInt(self.prof_cb1_ns)) / 1e6,
@@ -3653,13 +3726,38 @@ pub const Engine = struct {
                 .forward_chunk => {
                     const n_tok: usize = hdr.arg0;
                     const n_save: usize = hdr.arg1;
-                    const cap_taps: bool = hdr.arg2 != 0;
+                    const cap_taps: bool = (hdr.arg2 & 1) != 0;
+                    const is_spec_ver: bool = (hdr.arg2 & 2) != 0;
                     constants.assertAlways(n_tok <= tok_buf.len and n_save <= save_buf.len, "worker buf bounds");
                     try r.ctrlBroadcast(@ptrCast(tok_buf[0..n_tok].ptr), n_tok * @sizeOf(u32));
                     if (n_save > 0) {
                         try r.ctrlBroadcast(@ptrCast(save_buf[0..n_save].ptr), n_save * @sizeOf(EvalSaveItem));
                     }
+                    self.active_spec_verify = is_spec_ver;
+                    defer self.active_spec_verify = false;
                     try self.forwardChunkLocal(tok_buf[0..n_tok], save_buf[0..n_save], null, cap_taps);
+                },
+                .forward_chunk_tree => {
+                    const n_tok: usize = hdr.arg0;
+                    const n_save: usize = hdr.arg1;
+                    const cap_taps: bool = hdr.arg2 != 0;
+                    var payload: TreeMaskPayload = undefined;
+                    try r.ctrlBroadcast(std.mem.asBytes(&payload), @sizeOf(TreeMaskPayload));
+                    constants.assertAlways(n_tok <= tok_buf.len and n_save <= save_buf.len, "worker tree buf bounds");
+                    try r.ctrlBroadcast(@ptrCast(tok_buf[0..n_tok].ptr), n_tok * @sizeOf(u32));
+                    if (n_save > 0) {
+                        try r.ctrlBroadcast(@ptrCast(save_buf[0..n_save].ptr), n_save * @sizeOf(EvalSaveItem));
+                    }
+                    self.active_tree_mode = true;
+                    self.active_tree_depths = payload.depths;
+                    self.active_tree_masks = payload.masks;
+                    defer self.active_tree_mode = false;
+                    try self.forwardChunkLocal(tok_buf[0..n_tok], save_buf[0..n_save], null, cap_taps);
+                },
+                .compact_tree_kv => {
+                    var path: [16]u32 = undefined;
+                    try r.ctrlBroadcast(std.mem.asBytes(&path), @sizeOf([16]u32));
+                    try self.compactTreeKvLocal(hdr.arg0, hdr.arg1, path);
                 },
                 .forward_chunk_media => {
                     const n_tok: usize = hdr.arg0;
@@ -4018,6 +4116,123 @@ pub const Engine = struct {
                                 finish_reason = .aborted;
                                 break;
                             }
+                            continue;
+                        }
+
+                        if (sp.spec_tree or sp.prompt_lookup) {
+                            const max_depth = @min(sp.default_draft_k, @min(rem - 1, ctx_rem - 1));
+                            const max_nodes_cap = @min(speculative.MAX_TREE_NODES, ctx_rem);
+                            const t_d0 = nowNs();
+
+                            var tree: speculative.DraftTree = undefined;
+                            const lookup_max_k = @min(speculative.MAX_TREE_NODES - 1, @min(rem - 1, ctx_rem - 1));
+                            if (sp.prompt_lookup) {
+                                if (speculative.proposePromptLookup(history.items, prompt_tokens.len, lookup_max_k)) |lt| {
+                                    tree = lt;
+                                } else if (sp.spec_tree) {
+                                    tree = try self.broadcastDraftProposeDFlash2Tree(tok, max_depth, max_nodes_cap, sampling.temperature, &rng);
+                                } else {
+                                    const prop = try self.broadcastDraftProposeDFlash2(tok, max_depth, sampling.temperature, &rng);
+                                    tree = speculative.DraftTree.fromLinear(tok, &prop);
+                                }
+                            } else {
+                                tree = try self.broadcastDraftProposeDFlash2Tree(tok, max_depth, max_nodes_cap, sampling.temperature, &rng);
+                            }
+                            const t_d1 = nowNs();
+                            sp.stats.draft_ns += (t_d1 - t_d0);
+
+                            const B = tree.count;
+                            for (0..B) |bi| save_items[bi] = .{ .chunk_row = @intCast(bi), .eval_slot = @intCast(bi) };
+
+                            const pos_before = self.kv_pos;
+                            if (tree.is_tree) {
+                                try self.broadcastChunkTree(tree.tokens[0..B], save_items[0..B], tree.depths, tree.masks, true);
+                            } else {
+                                try self.broadcastChunkOptsEx(tree.tokens[0..B], save_items[0..B], true, true);
+                            }
+                            try self.broadcastEvalLmHead(B, false);
+
+                            const local_topks = self.scratch.topk_local.asConstSlice(kernels_mod.LocalTopKOutput)[0..B];
+                            const peer_slice: ?[]const kernels_mod.LocalTopKOutput = if (self.rdma) |*r| blk: {
+                                try r.exchange(
+                                    self.scratch.topk_local.asBytes().ptr,
+                                    @ptrCast(&peer_topks),
+                                    B * @sizeOf(kernels_mod.LocalTopKOutput),
+                                );
+                                break :blk peer_topks[0..B];
+                            } else null;
+
+                            const vr = speculative.verifyTree(
+                                &tree,
+                                local_topks,
+                                peer_slice,
+                                sampling.temperature,
+                                sampling.top_p,
+                                sampling.top_k,
+                                &rng,
+                            );
+                            const t_v1 = nowNs();
+                            sp.stats.verify_ns += (t_v1 - t_d1);
+
+                            if (vr.used_side_branch) {
+                                try self.broadcastCompactTreeKv(pos_before, vr.n_keep, vr.path);
+                            }
+                            if (vr.n_keep < B) {
+                                try self.setKvPos(pos_before + vr.n_keep);
+                            }
+                            for (0..vr.n_keep) |ki| {
+                                try self.kv_token_history.append(self.allocator, tree.tokens[vr.path[ki]]);
+                            }
+                            try self.broadcastDraftIngestCtx(0, vr.n_keep, pos_before);
+                            self.draft_kv_synced_pos = pos_before + vr.n_keep;
+
+                            sp.stats.cycles += 1;
+                            sp.stats.proposed_tokens += (B - 1);
+                            sp.stats.accepted_tokens += vr.accepted;
+                            sp.stats.emitted_tokens += vr.n_keep;
+                            if (tree.is_prompt_lookup) {
+                                sp.stats.lookup_cycles += 1;
+                                sp.stats.lookup_accepted += vr.accepted;
+                            } else if (tree.is_tree) {
+                                sp.stats.tree_cycles += 1;
+                                if (vr.used_side_branch) sp.stats.tree_side_accepts += 1;
+                            }
+
+                            var stopped = false;
+                            for (1..vr.n_keep) |ki| {
+                                const atok = tree.tokens[vr.path[ki]];
+                                if (isStopToken(atok)) {
+                                    finish_reason = .stop;
+                                    stopped = true;
+                                    break;
+                                }
+                                try out_tokens.append(allocator, atok);
+                                try history.append(allocator, atok);
+                                keep_going = if (on_token_cb) |cb| cb(on_token_ctx, atok) else true;
+                                if (!keep_going) {
+                                    finish_reason = .aborted;
+                                    stopped = true;
+                                    break;
+                                }
+                                if (out_tokens.items.len >= eff_max_new) {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                            if (stopped) break;
+
+                            if (isStopToken(vr.bonus_token)) {
+                                finish_reason = .stop;
+                                break;
+                            }
+                            try out_tokens.append(allocator, vr.bonus_token);
+                            try history.append(allocator, vr.bonus_token);
+                            keep_going = if (on_token_cb) |cb| cb(on_token_ctx, vr.bonus_token) else true;
+                            if (!keep_going) {
+                                finish_reason = .aborted;
+                                break;
+                            }
+                            tok = vr.bonus_token;
                             continue;
                         }
 

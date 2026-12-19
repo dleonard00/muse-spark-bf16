@@ -6,18 +6,24 @@ A zero-dependency **Zig + Metal 4.1 (NAX) + 4-rail Thunderbolt 5 RDMA** inferenc
 
 ## Headline Results (Dual 512 GB Apple M5 Ultra Mac Studios)
 
-| Metric | Control Baseline (3-Tier BF16) | Optimized (`muse-spark-bf16` R2) | Speedup / Notes |
-|---|---:|---:|---|
-| **Decode (`c=1` median)** | 2.32 tok/s | **11.24 tok/s** | **4.84×** faster |
-| **Decode (`c=1` peak)** | 2.32 tok/s | **14.46 tok/s** | **6.22×** faster |
-| **Decode (`c=1` mean)** | 2.32 tok/s | **11.37 tok/s** | **4.90×** faster |
-| **Prefill (median / peak)** | 46.69 tok/s | **91.93 / 98.76 tok/s** | **1.97×–2.12×** faster |
-| **TTFT (median / best)** | ~19.5 s | **9.88 s / 9.19 s** | Sub-10 s TTFT |
-| **Concurrent `c=4` aggregate** | — | **8.03 tok/s** (4/4 OK) | Full stability |
-| **Tier-1 Expert Hit Rate** | ~71% | **97.09%** | Lossless Zip11 RAM + LFU + Lookahead |
-| **DFlash2 Speculative Decoding** | Off | **3.42 tokens/step (63.5% accept)** | Adaptive-K (`k=7`, Q4_0 draft, exact BF16 verify) |
-| **Peak Node Memory** | ≤440 GiB | **439.5 GiB RSS / 429.6 GiB wired** | Strictly within ≤440 GiB/node cap |
-| **Quality & Modality Parity** | Reference BF16 | **7/7 exact greedy, 12/12 modalities PASS** | Text, reasoning, tools, image, audio, video, SSE |
+| Metric | Control Baseline (3-Tier BF16) | R2 (`exp34`) | **R3 Winner (Current)** | Speedup / Notes |
+|---|---:|---:|---:|---|
+| **Decode (`c=1` median, `bench_ab`)** | 2.32 tok/s | 11.24 tok/s | **11.43 tok/s** | **4.92×** vs Control (`+1.6%` vs R2) |
+| **Decode (`c=1` mean, `bench_ab`)** | 2.32 tok/s | 11.37 tok/s | **12.41 tok/s** | **5.34×** vs Control (`+9.2%` vs R2) |
+| **Decode (`c=1` peak, `bench_ab`)** | 2.32 tok/s | 14.46 tok/s | **20.08 tok/s** | **8.64×** vs Control (`+38.9%` vs R2) |
+| **Decode (`c=1, T=0.6` med / peak)** | — | — | **10.33 / 14.86 tok/s** | Exact SpecInfer multi-child LC tree |
+| **Thinking (`reasoning_effort=high`)** | — | — | **11.45 tok/s** | TTFT 6.54 s |
+| **File-Edit / Code-Repeat Decode** | — | 8.51 tok/s | **9.72–10.20 tok/s** | **`+14.2%–19.9%`** decode, **`-15%`** TTFT |
+| **1K Cold Prefill (median / peak)** | 46.69 tok/s | 91.93 / 98.76 tok/s | **104.21 / 109.18 tok/s** | **2.23×–2.34×** vs Control (`+13.4%` vs R2) |
+| **1K TTFT (median / best)** | ~19.5 s | 9.88 s / 9.19 s | **8.71 s / 8.32 s** | **`-1.17 s`** vs R2 |
+| **4K Cold / Warm Prefill** | ~47 tok/s | 141.49 tok/s (`22.14 s`) | **183.18 tok/s (`17.10 s`)** / **444–489 ms** | **`+29.5%`** cold; **6.4–7.1K tok/s** warm |
+| **16K Cold / Warm Prefill (`12K–17K`)** | ~47 tok/s | ~99 tok/s | **213.0–233.6 tok/s** / **530 ms** | **2.37×** vs R2 (**5.0×** Ctrl 0); **22.7K tok/s** warm |
+| **Concurrent `c=4` Aggregate** | — | 8.03 tok/s (4/4 OK) | **8.74 tok/s (4/4 OK)** | **`+8.8%`** vs R2 (up to `14.74 tok/s` per stream) |
+| **16K Needle-in-a-Haystack (`17.3K`)** | — | — | **3/3 PASS** (start/mid/end) | `232.2 / 233.6 / 233.2 tok/s` cold prefill |
+| **Multimodal E2E (Image / Audio / Video)** | — | 68.1 s / 46.5 s / 92.0 s | **38.6 s (`1.76×`) / 43.4 s / 76.1 s (`1.21×`)** | All modalities + tools PASS |
+| **Speculative Acceptance (`DFlash2` + Tree + Lookup)** | Off | 3.42 tok/step | **3.79–3.88 tok/step** | Dominance-guaranteed `B≤8` tree + 6/8-gram lookup |
+| **Peak Node Memory & Stability** | ≤440 GiB | 439.5 GiB RSS / 429.6 GiB wired | **417.7 / 417.5 GiB RSS, 429.5 GiB wired** | **`0.00 MB`** swap growth & **`0`** IOGPU errors on both Macs |
+| **Quality Parity** | Reference BF16 | 100% lossless BF16 | **100% lossless BF16 (4/4 exact greedy text + 60/60 unit tests)** | Zero target weight or KV quantization |
 
 ---
 
@@ -63,14 +69,17 @@ Running a **1.644 TB unquantized BF16** model across **1.0 TB of pooled RAM** (w
    - **Zip12 Dense (`--zip12-dense`) + Offload Embed (`--offload-embed`):** Frees additional unified RAM for Tier-1 expert residency.
 3. **4-Rail Thunderbolt 5 RDMA:**
    - Auto-discovers all 4 active `rdma_en*` rails (`--dev0 auto --dev1 auto`) and stripes TP=2/EP=2 AllReduce collectives across all rails simultaneously.
-4. **Lossless Adaptive-K DFlash2 Speculative Decoding (`--spec dflash2 --draft-q4`):**
-   - Runs the 5-layer Qwen3 non-causal block-diffusion drafter in on-the-fly Q4_0 with adaptive verification width (`--draft-k 7 --adaptive-k --adaptive-slot-thresh 0.35 --adaptive-cum-thresh 0.25`) and grouped MoE verification (`--grouped-moe-verify`).
-   - Target verification is 100% exact BF16 — guaranteeing **bitwise-identical greedy outputs** and exact Leviathan-Chen rejection sampling at `T > 0`.
-5. **Double-Buffered Pipelined Prefill & Zero-Spill Metal 4.1 Kernels:**
-   - Stream-through double-buffered prefill (`--chunk 512`) nearly doubled prefill throughput (`46.7 → 91.9–98.8 tok/s`) and cut TTFT below 10 s.
-   - Zero-spill fused RMSNorm + residual add + parallel lookahead command buffers minimize per-token GPU latency.
+4. **Lossless DFlash2 + Dominance-Guaranteed Multi-Branch Tree + Prompt-Lookup Speculative Decoding (`--spec dflash2 --draft-q4 --spec-tree --tree-nodes 8 --tree-thresh 0.24 --prompt-lookup`):**
+   - Runs the 5-layer Qwen3 non-causal block-diffusion drafter in on-the-fly Q4_0 with adaptive spine width (`--draft-k 7 --adaptive-k --adaptive-slot-thresh 0.35 --adaptive-cum-thresh 0.25`) and grouped MoE verification (`--grouped-moe-verify`).
+   - **Move 37 Zero-Extra-GPU-Pass Multi-Branch Tree (`--spec-tree --tree-nodes 8 --tree-thresh 0.24`):** Uses spare slots inside the `B ≤ 8` verification batch to attach up to 2 high-probability side-branch alternatives without increasing MoE/NVMe miss fan-out, backed by custom tree-masked Metal 4.1 SWA+RoPE / Full+NoPE attention kernels and single-dispatch 2D multi-layer KV + tap compaction (`kv_compact_tree_path` / `tap_compact_tree_path`).
+   - **High-Precision 6/8-Gram Prompt-Lookup Hybrid (`--prompt-lookup`):** Zero-overhead n-gram matcher (6-gram in prompt / 8-gram in history, up to 14 draft tokens) that fires ahead of DFlash2 on verbatim code/file edits (`+14–20%` on file edits, `20.08 tok/s` peak on code generation).
+   - Target verification is 100% exact BF16 — guaranteeing bitwise-identical greedy outputs and exact SpecInfer multi-child Leviathan-Chen residual rejection sampling at `T > 0`.
+5. **Super-Chunk Cold-Expert Amortization (`G_CAP = 8192`) + Coalesced `BM=64, BK=32` NAX Zip12 GEMM:**
+   - Amortizes cold NVMe expert loads across up to 8,192 tokens per layer with LBA-sorted miss waves and double-buffered warm-GPU / cold-NVMe overlap, lifting 4K cold prefill by `+29.5%` (`141.5 → 183.2 tok/s`) and 16K cold prefill to **`213.0–233.6 tok/s`** (`2.37×` vs R2, `5.0×` vs Control 0) with **sub-0.55 s warm prefix resume**.
+   - Coalesced `BM=64, BK=32` `gemm_zip12_nax` speeds up dense prefill projections by `+25%` (`1K` prefill `91.9 → 104.2–109.2 tok/s`, TTFT `9.88 s → 8.32–8.71 s`).
+   - Stale priority-queue cancellation in `TierBank.prefetchLayer` + priority-ordered Top-1-first lookahead prevents mispredicted past-layer stripes from occupying NVMe threads.
 6. **Full Native Multimodal Support:**
-   - Native macOS `ImageIO` / `AVFoundation` / `AudioToolbox` / `CoreVideo` bridges (`native/media_macos.m`) + Metal 4.1 vision (50-layer ViT) & audio (4-stage ConvNet) encoders.
+   - Native macOS `ImageIO` / `AVFoundation` / `AudioToolbox` / `CoreVideo` bridges (`native/media_macos.m`) + Metal 4.1 vision (50-layer ViT) & audio (4-stage ConvNet) encoders — accelerating 4K-token image understanding (`1.76×`) and 10K-token video understanding (`1.21×`) via Super-Chunk prefill.
 
 ---
 
@@ -158,7 +167,7 @@ PEER_ROOT='$HOME/muse-spark-bf16' \
   --threads 16 \
   --conveyor-slots 14 \
   --safety-gib 11 \
-  --tier1-gib 418 \
+  --tier1-gib 417 \
   --zero-copy-swap \
   --lfu-admission \
   --prio-io \
@@ -174,6 +183,11 @@ PEER_ROOT='$HOME/muse-spark-bf16' \
   --adaptive-slot-thresh 0.35 \
   --adaptive-cum-thresh 0.25 \
   --lookahead-topk 3 \
+  --spec-tree \
+  --tree-nodes 8 \
+  --tree-thresh 0.24 \
+  --prompt-lookup \
+  --expert-profile results/kld_expert_profile.bin \
   --zip11-cache cache/zip11_cold_rank0.bin
 ```
 
@@ -231,6 +245,23 @@ curl -s http://127.0.0.1:8196/v1/responses \
 ```bash
 PEER_HOST=mac-rank1 ./muse-spark-bf16-ctl stop
 ```
+
+---
+
+## Acknowledgements & Credits
+
+This project builds on and was informed by outstanding open research and community engineering:
+
+- **Meta AI — Muse-Spark-Open-816B-A42B & DFlash2:** Open-weight 816B-A42B multimodal MoE checkpoint and 5-layer block-diffusion speculative drafter ([`meta-models/Muse-Spark-open-816B-A42B`](https://huggingface.co/meta-models/Muse-Spark-open-816B-A42B), [`meta-models/Muse-Spark-Open-DFlash2`](https://huggingface.co/meta-models/Muse-Spark-Open-DFlash2)).
+- **Speculative Decoding & Multi-Branch Tree Verification:**
+  - Leviathan, Kalman & Matias (2023), *Fast Inference from Transformers via Speculative Decoding* ([arXiv:2211.17192](https://arxiv.org/abs/2211.17192)) — exact lossless rejection sampling.
+  - Miao et al. (2023), *SpecInfer: Accelerating Generative Large Language Model Serving with Tree-based Speculative Inference and Verification* ([arXiv:2305.09781](https://arxiv.org/abs/2305.09781)) — exact multi-child residual tree verification at `T > 0`.
+  - Chen et al. (2024), *Sequoia: Scalable, Robust, and Hardware-aware Speculative Decoding* ([arXiv:2402.12374](https://arxiv.org/abs/2402.12374)) — hardware-cost-aware speculative tree depth and branching under fixed verification budgets.
+- **Prompt Lookup Decoding:** Apoorv Saxena ([`apoorvumang/prompt-lookup-decoding`](https://github.com/apoorvumang/prompt-lookup-decoding)) — zero-parameter n-gram prompt/history speculative drafting for verbatim code and document edits.
+- **3-Tier NVMe MoE Streaming & Cache Policy Insights:** Community NVMe streaming & scan-resistant LFU admission studies including [`beamivalice/sushi`](https://github.com/beamivalice/sushi) (evaluated scan-resistant doorkeeper LFU and LBA-ordered `F_NOCACHE` pread waves; empirically validated that LBA-sorted Super-Chunk waves + baseline aged LFU admission beat both unguarded LRU and over-restrictive 2-hit doorkeepers on 816B-A42B).
+- **Optimization Methodology & Tooling:**
+  - [`inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill) — roofline modeling, noise-controlled A/B ledger discipline, and strict quality/memory gates.
+  - [`move-37`](https://github.com/DannyMac180/skills/tree/main/move-37) ([Attention Heads](https://www.attentionheads.ai/move-37)) — first-principles reframing behind lossless Zip11/Zip12 compression and Dominance-Guaranteed `B ≤ 8` tree verification.
 
 ---
 

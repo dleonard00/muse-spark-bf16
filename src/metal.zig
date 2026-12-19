@@ -153,6 +153,10 @@ pub const Context = struct {
         return mm_push_constants(self.ptr, @ptrCast(val), @sizeOf(T));
     }
 
+    pub fn pushConstantsBytes(self: *Context, bytes: []const u8) u64 {
+        return mm_push_constants(self.ptr, @ptrCast(bytes.ptr), bytes.len);
+    }
+
     pub fn cmdBegin(self: *Context) !void {
         if (mm_cmd_begin(self.ptr) != 0) return error.MetalCmdBeginFailed;
     }

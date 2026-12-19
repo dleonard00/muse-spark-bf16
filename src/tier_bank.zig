@@ -938,6 +938,9 @@ pub const TierBank = struct {
 
     /// Asynchronously enqueues `F_NOCACHE` `pread`s on the Storage Thread Pool into Conveyor slots
     /// (safe for speculative cross-layer lookahead because it never evicts Tier-1 until accessed).
+    /// When priority I/O (`prio_io`) is enabled, cancels any unstarted stale speculative stripes
+    /// from earlier layers still lingering in `pq_queue` (e.g., when a layer had 0 misses and
+    /// skipped `stageWaveAsync`) so NVMe bandwidth and Conveyor slots focus strictly on `layer`.
     pub fn prefetchLayer(self: *TierBank, layer: u16, predicted_experts: []const u16) void {
         if (self.conveyor_slots.len == 0) return;
         self.mu.lock();
@@ -946,6 +949,28 @@ pub const TierBank = struct {
 
         const n_parts = self.expertStripeParts();
         const use_pq = self.cfg.prio_io;
+        if (use_pq and self.pq_count > 0) {
+            const n_old = self.pq_count;
+            for (0..n_old) |_| {
+                const task = self.pq_queue[self.pq_head];
+                self.pq_head = (self.pq_head + 1) % MAX_PREFETCH_QUEUE;
+                self.pq_count -= 1;
+                if (task.key.layer == layer) {
+                    self.pq_queue[self.pq_tail] = task;
+                    self.pq_tail = (self.pq_tail + 1) % MAX_PREFETCH_QUEUE;
+                    self.pq_count += 1;
+                } else if (task.target == .conveyor and task.slot_idx < self.conveyor_slots.len) {
+                    const cs = &self.conveyor_slots[task.slot_idx];
+                    cs.part_failed = true;
+                    if (cs.pending_parts > 0) cs.pending_parts -= 1;
+                    if (cs.pending_parts == 0) {
+                        cs.state = .free;
+                        cs.in_use = false;
+                        self.cond.broadcast();
+                    }
+                }
+            }
+        }
         var enqueued_any = false;
         for (predicted_experts) |eid| {
             const key = ExpertKey{ .layer = layer, .expert = eid };

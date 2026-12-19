@@ -13,6 +13,14 @@ struct TapCopyParams {
     uint32_t slot_idx;
 };
 
+struct TapCompactParams {
+    uint32_t D;
+    uint32_t num_slots;
+    uint32_t n_keep;
+    uint32_t _pad;
+    uint32_t path[16];
+};
+
 struct DraftEmbedParams {
     uint32_t B;
     uint32_t D;
@@ -105,6 +113,20 @@ kernel void copy_f32_to_bf16_concat_slot(
     uint c = gid - b * d4;
     uint64_t dst_idx = ((uint64_t)b * (uint64_t)p.num_slots + (uint64_t)p.slot_idx) * (uint64_t)d4 + (uint64_t)c;
     tap_buf[dst_idx] = as_type<ushort4>(bfloat4(h_f32[gid]));
+}
+
+kernel void tap_compact_tree_path(
+    device ushort4* tap_buf       [[buffer(0)]],
+    constant TapCompactParams& p  [[buffer(1)]],
+    uint gid                      [[thread_position_in_grid]]
+) {
+    uint row_v4 = (p.D >> 2) * p.num_slots;
+    if (gid >= row_v4) return;
+    for (uint i = 1u; i < p.n_keep; ++i) {
+        uint src = p.path[i];
+        if (src == i) continue;
+        tap_buf[(uint64_t)i * (uint64_t)row_v4 + gid] = tap_buf[(uint64_t)src * (uint64_t)row_v4 + gid];
+    }
 }
 
 // ----------------------------------------------------------------------------
