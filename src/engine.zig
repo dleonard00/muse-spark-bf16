@@ -688,6 +688,7 @@ const CtrlOp = enum(u32) {
     gather_expert_hist = 11,
     forward_chunk_tree = 12,
     compact_tree_kv = 13,
+    warm_gpu = 14,
 };
 
 const TreeMaskPayload = extern struct {
@@ -2028,7 +2029,7 @@ pub const Engine = struct {
         const KTOP: u32 = constants.TOP_K;
         const start_pos = self.kv_pos;
 
-        const G_CAP: usize = @min(T, 8192);
+        const G_CAP: usize = @min(T, 18432);
         var h_plan = BudgetPlan.init(arena_mod.DEFAULT_SLAB_BYTES);
         h_plan.reserveDefault(T * H * 4); // h_all
         h_plan.reserveDefault(G_CAP * H * 4); // g_hidden_b
@@ -2805,10 +2806,58 @@ pub const Engine = struct {
     fn kickLookaheadPrefetch(self: *Engine, next_layer: usize, B: usize) void {
         const KTOP: usize = constants.TOP_K;
         const full_pred = self.scratch.lookahead_inds.asConstSlice(u32)[0 .. B * KTOP];
-        var topk_inds: [16 * constants.TOP_K]u32 = undefined;
-        var n_la: usize = 0;
         const k_la = @min(self.cfg.lookahead_topk, KTOP);
         if (k_la == 0) return;
+
+        // Move 37 R4: Weight-Mass-Ranked Full-TopK Lookahead Prefetch (ranks cold misses by total
+        // predicted router mass across all B verify tokens, capped so NVMe is never flooded!).
+        if (k_la >= 4) {
+            const full_w = self.scratch.lookahead_weights.asConstSlice(f32)[0 .. B * KTOP];
+            var mass: [constants.NUM_EXPERTS]f32 = @splat(0.0);
+            var seen_list: [constants.NUM_EXPERTS]u16 = undefined;
+            var n_seen: usize = 0;
+            for (0..B) |bi| {
+                // Anchor/prefix tokens get slight boost so critical-path experts start first
+                const tok_boost: f32 = if (bi == 0) 1.25 else 1.0;
+                for (0..k_la) |ki| {
+                    const eid_u32 = full_pred[bi * KTOP + ki];
+                    if (eid_u32 >= constants.NUM_EXPERTS) continue;
+                    const eid: u16 = @intCast(eid_u32);
+                    if (!self.cfg.solo and constants.expertOwnerRank(eid) != self.cfg.rank) continue;
+                    const w = @max(@as(f32, 0.001), full_w[bi * KTOP + ki]) * tok_boost;
+                    if (mass[eid] == 0.0) {
+                        seen_list[n_seen] = eid;
+                        n_seen += 1;
+                    }
+                    mass[eid] += w;
+                }
+            }
+            if (n_seen == 0) return;
+            // Insertion sort descending by total routing mass (n_seen <= ~48, < 1 us on CPU)
+            var i: usize = 1;
+            while (i < n_seen) : (i += 1) {
+                const key = seen_list[i];
+                const km = mass[key];
+                var j: usize = i;
+                while (j > 0 and mass[seen_list[j - 1]] < km) : (j -= 1) {
+                    seen_list[j] = seen_list[j - 1];
+                }
+                seen_list[j] = key;
+            }
+            const cap_cold: usize = blk: {
+                const env = std.c.getenv("MUSE_MAX_PREFETCH");
+                if (env) |p| {
+                    const s = std.mem.span(p);
+                    if (std.fmt.parseInt(usize, s, 10)) |v| break :blk @max(@as(usize, 1), @min(v, 14)) else |_| {}
+                }
+                break :blk 4;
+            };
+            self.bank.prefetchLayerCapped(@intCast(next_layer), seen_list[0..n_seen], cap_cold);
+            return;
+        }
+
+        var topk_inds: [16 * constants.TOP_K]u32 = undefined;
+        var n_la: usize = 0;
         // Priority-ordered (rank ki outer, token bi inner): Top-1 anchor/prefix experts start first!
         for (0..k_la) |ki| {
             for (0..B) |bi| {
@@ -2826,6 +2875,9 @@ pub const Engine = struct {
     /// Saves requested rows from final F32 hidden stream into `eval_hidden_f32[slot]`.
     fn forwardChunkLocal(self: *Engine, chunk_tokens: []const u32, save_items: []const EvalSaveItem, media_embeds_opt: ?[]const u16, capture_taps: bool) !void {
         const B: usize = chunk_tokens.len;
+        if (B == 0 or B > self.cfg.prefill_chunk) {
+            std.debug.print("[FATAL-CHUNK] rank={d} B={d} prefill_chunk={d} kv_pos={d} spec={} tree={}\n", .{ self.cfg.rank, B, self.cfg.prefill_chunk, self.kv_pos, self.active_spec_verify, self.active_tree_mode });
+        }
         constants.assertAlways(B > 0 and B <= self.cfg.prefill_chunk, "valid chunk batch size");
         const B_u32: u32 = @intCast(B);
         const pos: u32 = @intCast(self.kv_pos);
@@ -2896,6 +2948,21 @@ pub const Engine = struct {
 
         const prof_on = (B <= 16);
         if (prof_on) self.prof_decode_calls += 1;
+
+        // Move 37 R4: Dual-Size Zero-Barrier Ping-Pong Streamed RDMA (124 -> 1 barrier per forward pass!)
+        const use_stream_rdma = blk: {
+            if (self.rdma) |*r| {
+                const nb0 = B * H * @sizeOf(f32);
+                const nb1 = B * MH * @sizeOf(u16);
+                const smax = r.streamMaxBytes();
+                if (B <= 16 and nb0 <= smax and nb1 <= smax) {
+                    try r.streamBeginDual(nb0, nb1);
+                    break :blk true;
+                }
+            }
+            break :blk false;
+        };
+
         for (0..self.cfg.num_layers) |l| {
             const lw = &self.weights.layers[l];
 
@@ -2903,7 +2970,12 @@ pub const Engine = struct {
             const t_p0 = if (prof_on) nowNs() else 0;
             if (self.rdma) |*r| {
                 const br_f32_ptr = self.scratch.branch_buf_f32.asSlice(f32).ptr;
-                try r.allReduceSumF32(br_f32_ptr, br_f32_ptr, B * H);
+                if (use_stream_rdma) {
+                    try r.streamAllReduceSumF32(0, br_f32_ptr, br_f32_ptr, B * H);
+                    if (l + 1 < self.cfg.num_layers) try r.streamRepostRecv(0);
+                } else {
+                    try r.allReduceSumF32(br_f32_ptr, br_f32_ptr, B * H);
+                }
             }
             const t_p1 = if (prof_on) nowNs() else 0;
             if (prof_on) self.prof_rdma_o_ns += (t_p1 -| t_p0);
@@ -3192,7 +3264,12 @@ pub const Engine = struct {
             const t_p3 = if (prof_on) nowNs() else 0;
             if (self.rdma) |*r| {
                 const mc_ptr = self.scratch.moe_combined.asSlice(u16).ptr;
-                try r.allReduceSumBf16(mc_ptr, mc_ptr, B * MH);
+                if (use_stream_rdma) {
+                    try r.streamAllReduceSumBf16(1, mc_ptr, mc_ptr, B * MH);
+                    if (l + 1 < self.cfg.num_layers) try r.streamRepostRecv(1);
+                } else {
+                    try r.allReduceSumBf16(mc_ptr, mc_ptr, B * MH);
+                }
             }
             const t_p4 = if (prof_on) nowNs() else 0;
             if (prof_on) self.prof_rdma_moe_ns += (t_p4 -| t_p3);
@@ -3431,6 +3508,17 @@ pub const Engine = struct {
         try self.ctx.submitAndWaitFast();
     }
 
+    /// Move 37 R4: Non-blocking Rank-1 Zero-Gap GPU Keepalive + Layer-0 SLC Pre-Warm
+    /// (prevents SSH background-session AGX GPU DVFS downclock on tops-mac-studio!).
+    pub fn clusterWarmRank1Gpu(self: *Engine, n_layers: u32) !void {
+        if (self.cfg.rank != 0 or self.rdma == null or n_layers == 0) return;
+        var hdr = CtrlHeader{
+            .op = @intFromEnum(CtrlOp.warm_gpu),
+            .arg0 = n_layers,
+        };
+        try self.rdma.?.ctrlBroadcast(std.mem.asBytes(&hdr), @sizeOf(CtrlHeader));
+    }
+
     fn broadcastCompactTreeKv(self: *Engine, pos_before: usize, n_keep: usize, path: [16]u32) !void {
         var path_copy = path;
         if (self.rdma) |*r| {
@@ -3571,15 +3659,21 @@ pub const Engine = struct {
         );
     }
 
-    fn broadcastDraftProposeDFlash2Tree(
+    fn broadcastDraftProposeDFlash2TreeInto(
         self: *Engine,
         anchor_tok: u32,
         max_depth: usize,
         max_nodes_cap: usize,
         temperature: f32,
         rng: *SplitMix64,
-    ) !speculative.DraftTree {
-        const sp = &(self.spec orelse return .{});
+        out_tree: *speculative.DraftTree,
+    ) !void {
+        const sp = &(self.spec orelse {
+            out_tree.* = .{ .count = 1 };
+            out_tree.tokens[0] = anchor_tok;
+            out_tree.masks[0] = 1;
+            return;
+        });
         if (self.rdma) |*r| {
             var hdr = CtrlHeader{
                 .op = @intFromEnum(CtrlOp.draft_propose_dflash2),
@@ -3593,7 +3687,7 @@ pub const Engine = struct {
         var draft_toks: [speculative.DFLASH2_BLOCK_SIZE]u32 = @splat(speculative.DFLASH2_MASK_TOKEN_ID);
         draft_toks[0] = anchor_tok;
         const emb_gpu = try self.prepareEmbeds(&draft_toks, null);
-        return sp.proposeDFlash2Tree(
+        try sp.proposeDFlash2TreeInto(
             &self.ctx,
             &self.ks,
             r_ptr,
@@ -3605,6 +3699,7 @@ pub const Engine = struct {
             max_nodes_cap,
             temperature,
             rng,
+            out_tree,
         );
     }
 
@@ -3758,6 +3853,33 @@ pub const Engine = struct {
                     var path: [16]u32 = undefined;
                     try r.ctrlBroadcast(std.mem.asBytes(&path), @sizeOf([16]u32));
                     try self.compactTreeKvLocal(hdr.arg0, hdr.arg1, path);
+                },
+                .warm_gpu => {
+                    // Move 37 R4: Bank-0 resident warm sweep on Rank 1 keeping AGX GPU clocks pinned & L0 hot in SLC!
+                    const n_warm: usize = @min(@as(usize, hdr.arg0), @min(self.cfg.num_layers, 16));
+                    if (n_warm > 0) {
+                        const H: u32 = constants.HIDDEN_SIZE;
+                        const HQ_L: u32 = @intCast(self.hq_local);
+                        const HK_L: u32 = @intCast(self.hk_local);
+                        const QKVG: u32 = (2 * HQ_L + 2 * HK_L) * @as(u32, constants.HEAD_DIM);
+                        self.ks.rotateArgTable();
+                        try self.ctx.cmdBegin();
+                        try self.ctx.encBegin();
+                        var li: usize = n_warm;
+                        while (li > 0) {
+                            li -= 1;
+                            self.dispatchDenseLinear(
+                                self.scratch.norm_buf.gpu_addr,
+                                self.weights.layers[li].qkvg_proj.gpu_addr,
+                                self.scratch.qkvg_buf.gpu_addr,
+                                1,
+                                QKVG,
+                                H,
+                            );
+                        }
+                        self.ctx.encEnd();
+                        try self.ctx.submitAndWaitFast();
+                    }
                 },
                 .forward_chunk_media => {
                     const n_tok: usize = hdr.arg0;
@@ -4001,6 +4123,8 @@ pub const Engine = struct {
         if (prompt_tokens.len >= self.cfg.max_ctx) return error.PromptExceedsMaxCtx;
 
         const use_spec = (self.spec != null) and (sampling.repetition_penalty == 1.0);
+        // Move 37 R4: Wake Rank-1 AGX GPU clocks + pre-warm Layer-0 SLC immediately on request start!
+        self.clusterWarmRank1Gpu(if (media_embeds_bf16 != null) 12 else 6) catch {};
         var cached_prefix_len = computeSafePrefixReuse(
             self.kv_token_history.items,
             self.kv_pos,
@@ -4125,23 +4249,29 @@ pub const Engine = struct {
                             const t_d0 = nowNs();
 
                             var tree: speculative.DraftTree = undefined;
+                            tree.count = 1;
+                            tree.is_tree = false;
+                            tree.is_prompt_lookup = false;
                             const lookup_max_k = @min(speculative.MAX_TREE_NODES - 1, @min(rem - 1, ctx_rem - 1));
                             if (sp.prompt_lookup) {
-                                if (speculative.proposePromptLookup(history.items, prompt_tokens.len, lookup_max_k)) |lt| {
-                                    tree = lt;
-                                } else if (sp.spec_tree) {
-                                    tree = try self.broadcastDraftProposeDFlash2Tree(tok, max_depth, max_nodes_cap, sampling.temperature, &rng);
-                                } else {
-                                    const prop = try self.broadcastDraftProposeDFlash2(tok, max_depth, sampling.temperature, &rng);
-                                    tree = speculative.DraftTree.fromLinear(tok, &prop);
+                                if (!speculative.proposePromptLookupInto(history.items, prompt_tokens.len, lookup_max_k, &tree)) {
+                                    if (sp.spec_tree) {
+                                        try self.broadcastDraftProposeDFlash2TreeInto(tok, max_depth, max_nodes_cap, sampling.temperature, &rng, &tree);
+                                    } else {
+                                        const prop = try self.broadcastDraftProposeDFlash2(tok, max_depth, sampling.temperature, &rng);
+                                        tree = speculative.DraftTree.fromLinear(tok, &prop);
+                                    }
                                 }
                             } else {
-                                tree = try self.broadcastDraftProposeDFlash2Tree(tok, max_depth, max_nodes_cap, sampling.temperature, &rng);
+                                try self.broadcastDraftProposeDFlash2TreeInto(tok, max_depth, max_nodes_cap, sampling.temperature, &rng, &tree);
                             }
                             const t_d1 = nowNs();
                             sp.stats.draft_ns += (t_d1 - t_d0);
 
                             const B = tree.count;
+                            if (B == 0 or B > speculative.MAX_TREE_NODES) {
+                                std.debug.print("[FATAL-TREE] B={d} is_tree={} is_pl={} rem={d} ctx_rem={d} max_depth={d} max_nodes_cap={d} sp_rank={d} spec_tree={} pl={}\n", .{ B, tree.is_tree, tree.is_prompt_lookup, rem, ctx_rem, max_depth, max_nodes_cap, sp.rank, sp.spec_tree, sp.prompt_lookup });
+                            }
                             for (0..B) |bi| save_items[bi] = .{ .chunk_row = @intCast(bi), .eval_slot = @intCast(bi) };
 
                             const pos_before = self.kv_pos;

@@ -16,8 +16,11 @@ typedef struct RdmaContext RdmaContext;
 #define RDMA_ERR_PEER_DISCONNECTED -4
 #define RDMA_ERR_IO               -5
 
-// Default chunk buffer size per slot: 12 MiB (2 x 6 MiB balanced ping-pong slots, within Apple's 15.625 MiB MR cap).
+// Default chunk buffer size per slot: 12 MiB (1 WQE x 3 MiB/rail across 4x TB5 rails -> 64 GB/s, within Apple's 15.625 MiB MR cap).
 #define RDMA_SLOT_BYTES (12u * 1024u * 1024u)
+// Max payload per slot when BOTH ping-pong slots are simultaneously armed in Zero-Barrier Streamed RDMA
+// (2 x 1.5 MiB/rail = 3.0 MiB/rail <= 3.5 MiB/rail posted-RECV cap).
+#define RDMA_STREAM_MAX_BYTES (6u * 1024u * 1024u)
 #define RDMA_DUAL_RAIL_THRESHOLD (32u * 1024u)
 #define RDMA_MAX_RAILS 4
 
@@ -80,6 +83,15 @@ void rdma_reset_stats(RdmaContext* ctx);
 void* rdma_send_buf(RdmaContext* ctx);
 void* rdma_recv_buf(RdmaContext* ctx);
 size_t rdma_slot_bytes(const RdmaContext* ctx);
+size_t rdma_stream_max_bytes(const RdmaContext* ctx);
+
+// Dual-Size Zero-Barrier Ping-Pong Streamed RDMA (62 layers x 2 = 124 AllReduces -> 1 barrier!).
+// Slot 0 (offset 0) carries o_proj FP32 (nbytes0), Slot 1 (offset 6 MiB) carries moe_combined BF16 (nbytes1).
+// Strict lockstep order: Slot 0 -> repost(0) -> Slot 1 -> repost(1) -> ...; omit repost on final layer!
+int rdma_stream_begin_dual(RdmaContext* ctx, size_t nbytes0, size_t nbytes1);
+int rdma_stream_repost_recv(RdmaContext* ctx, int slot);
+int rdma_stream_allreduce_sum_f32(RdmaContext* ctx, int slot, const float* in_ptr, float* out_ptr, size_t count);
+int rdma_stream_allreduce_sum_bf16(RdmaContext* ctx, int slot, const uint16_t* in_ptr, uint16_t* out_ptr, size_t count);
 
 // Synchronous barrier across both ranks (over dedicated ctrl_qp).
 int rdma_barrier(RdmaContext* ctx);

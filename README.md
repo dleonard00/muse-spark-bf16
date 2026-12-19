@@ -1,29 +1,29 @@
 # `muse-spark-bf16` — Bare-Metal Unquantized BF16 Engine for Muse-Spark-Open-816B-A42B
 
-A zero-dependency **Zig + Metal 4.1 (NAX) + 4-rail Thunderbolt 5 RDMA** inference server that runs the **unquantized 1.644 TB native BF16** `Muse-Spark-Open-816B-A42B` multimodal Mixture-of-Experts checkpoint (text + vision + audio + video) on **dual 512 GB Apple M5 Ultra Mac Studios (1 TB pooled unified memory)** — with **100% bitwise-exact BF16 numerical parity** (`7/7` exact greedy match across all modalities) and **zero weight quantization**.
+A zero-dependency **Zig + Metal 4.1 (NAX) + 4-rail Thunderbolt 5 RDMA** inference server that runs the **unquantized 1.644 TB native BF16** `Muse-Spark-Open-816B-A42B` multimodal Mixture-of-Experts checkpoint (text + vision + audio + video) on **dual 512 GB Apple M5 Ultra Mac Studios (1 TB pooled unified memory)** — with **100% bitwise-exact BF16 numerical parity**, **zero weight quantization**, **Zero-Xcode runtime Metal 4.1 compilation**, and full **OpenAI + Anthropic `/v1/messages` API compatibility**.
 
 ---
 
 ## Headline Results (Dual 512 GB Apple M5 Ultra Mac Studios)
 
-| Metric | Control Baseline (3-Tier BF16) | R2 (`exp34`) | **R3 Winner (Current)** | Speedup / Notes |
-|---|---:|---:|---:|---|
-| **Decode (`c=1` median, `bench_ab`)** | 2.32 tok/s | 11.24 tok/s | **11.43 tok/s** | **4.92×** vs Control (`+1.6%` vs R2) |
-| **Decode (`c=1` mean, `bench_ab`)** | 2.32 tok/s | 11.37 tok/s | **12.41 tok/s** | **5.34×** vs Control (`+9.2%` vs R2) |
-| **Decode (`c=1` peak, `bench_ab`)** | 2.32 tok/s | 14.46 tok/s | **20.08 tok/s** | **8.64×** vs Control (`+38.9%` vs R2) |
-| **Decode (`c=1, T=0.6` med / peak)** | — | — | **10.33 / 14.86 tok/s** | Exact SpecInfer multi-child LC tree |
-| **Thinking (`reasoning_effort=high`)** | — | — | **11.45 tok/s** | TTFT 6.54 s |
-| **File-Edit / Code-Repeat Decode** | — | 8.51 tok/s | **9.72–10.20 tok/s** | **`+14.2%–19.9%`** decode, **`-15%`** TTFT |
-| **1K Cold Prefill (median / peak)** | 46.69 tok/s | 91.93 / 98.76 tok/s | **104.21 / 109.18 tok/s** | **2.23×–2.34×** vs Control (`+13.4%` vs R2) |
-| **1K TTFT (median / best)** | ~19.5 s | 9.88 s / 9.19 s | **8.71 s / 8.32 s** | **`-1.17 s`** vs R2 |
-| **4K Cold / Warm Prefill** | ~47 tok/s | 141.49 tok/s (`22.14 s`) | **183.18 tok/s (`17.10 s`)** / **444–489 ms** | **`+29.5%`** cold; **6.4–7.1K tok/s** warm |
-| **16K Cold / Warm Prefill (`12K–17K`)** | ~47 tok/s | ~99 tok/s | **213.0–233.6 tok/s** / **530 ms** | **2.37×** vs R2 (**5.0×** Ctrl 0); **22.7K tok/s** warm |
-| **Concurrent `c=4` Aggregate** | — | 8.03 tok/s (4/4 OK) | **8.74 tok/s (4/4 OK)** | **`+8.8%`** vs R2 (up to `14.74 tok/s` per stream) |
-| **16K Needle-in-a-Haystack (`17.3K`)** | — | — | **3/3 PASS** (start/mid/end) | `232.2 / 233.6 / 233.2 tok/s` cold prefill |
-| **Multimodal E2E (Image / Audio / Video)** | — | 68.1 s / 46.5 s / 92.0 s | **38.6 s (`1.76×`) / 43.4 s / 76.1 s (`1.21×`)** | All modalities + tools PASS |
-| **Speculative Acceptance (`DFlash2` + Tree + Lookup)** | Off | 3.42 tok/step | **3.79–3.88 tok/step** | Dominance-guaranteed `B≤8` tree + 6/8-gram lookup |
-| **Peak Node Memory & Stability** | ≤440 GiB | 439.5 GiB RSS / 429.6 GiB wired | **417.7 / 417.5 GiB RSS, 429.5 GiB wired** | **`0.00 MB`** swap growth & **`0`** IOGPU errors on both Macs |
-| **Quality Parity** | Reference BF16 | 100% lossless BF16 | **100% lossless BF16 (4/4 exact greedy text + 60/60 unit tests)** | Zero target weight or KV quantization |
+| Metric | Control Baseline (3-Tier BF16) | R2 (`exp34`) | R3 (`dc7e758`) | **R4 Winner (Current)** | Speedup / Notes |
+|---|---:|---:|---:|---:|---|
+| **16K Cold Prefill (`17.3K` tok)** | ~46.7 tok/s | ~98.8 tok/s | 233.6 tok/s | **386.4–401.4 tok/s (`43.1 s`)** | **`+71.8%`** vs R3 (**`4.06×`** R2, **`8.60×`** Ctrl 0!) |
+| **16K Warm Prefill (`16.6K` tok)** | — | — | 530 ms | **776 ms (`21,433 tok/s`)** | Sub-second 16K prefix resume |
+| **4K Cold Prefill (`4.3K` tok)** | ~46.7 tok/s | 141.5 tok/s | 190.3 tok/s (`22.5 s`) | **270.4 tok/s (`15.85 s`)** | **`+42.1%`** vs R3 (**`2.94×`** R2, **`5.79×`** Ctrl 0!) |
+| **4K Warm Prefill** | — | — | 631 ms | **603.7 ms (`7,098 tok/s`)** | Sub-second 4K prefix resume |
+| **1K Cold Prefill (med / peak)** | 46.69 tok/s | 91.9 / 98.8 tok/s | 104.2 / 114.9 tok/s | **106.8–117.8 / 119.8 tok/s** | **`2.56×`** vs Ctrl 0; `8.50 s` TTFT (`bench_ab`) |
+| **Decode (`c=1` `bench_ab` med / mean / peak)** | 2.32 tok/s | 11.24 / 11.37 / 14.46 tok/s | 11.43 / 12.41 / 20.08 tok/s | **10.50 / 10.85 / 16.09 tok/s** | **4.52×–6.93×** vs Ctrl 0 (`3.89–3.93` acc_len) |
+| **Decode (`c=1, T=0.6` med / peak)** | — | — | 10.33 / 14.86 tok/s | **10.12 / 11.76 tok/s** | Exact SpecInfer multi-child LC tree |
+| **Thinking (`reasoning_effort=high`)** | — | — | 11.45 tok/s | **11.38 tok/s** | TTFT `6.85 s` |
+| **File-Edit / Code-Repeat Decode** | — | 8.51 tok/s | 8.58–9.72 tok/s | **9.44 tok/s (`+10.0%` vs R3 ctrl)** | Tile-0 `cap_k=6` (`B≤7`) prompt-lookup (`83.3%` accept) |
+| **Concurrent `c=4` Aggregate** | — | 8.03 tok/s | 8.74 tok/s | **8.27 tok/s (4/4 OK)** | `9.18–13.33 tok/s` per stream |
+| **16K Needle-in-a-Haystack (`17.3K`)** | — | — | 3/3 PASS (`233 tok/s`) | **3/3 PASS (`394.6–401.4 tok/s`)** | Start / middle / end exact recall |
+| **Multimodal E2E (Image / Audio / Video)** | — | 68.1 s / 46.5 s / 92.0 s | 38.6 s / 43.4 s / 76.1 s | **38.1 s / 55.1 s / 52.3 s (`1.76×` video!)** | 10K-tok video E2E cut **`-23.8 s`** vs R3! |
+| **API Surface & Tool Calling** | Chat only | Chat + Responses | Chat + Responses | **15/15 PASS (+ `/v1/completions` + Anthropic `/v1/messages`)** | NS + SSE + `thinking` + `tool_use` + vision |
+| **Zero-Xcode Runtime Metal 4.1 (`tops`)** | Requires Xcode | Requires Xcode | Requires Xcode | **PASS (7 shader libs compiled on-device)** | `931.6 GB/s` Zip12 on CommandLineTools-only Mac |
+| **Peak Node Memory & Stability** | ≤440 GiB | 439.5 GiB RSS | 417.7 / 417.5 GiB RSS | **420.1 / 420.4 GiB RSS, 433.2 GiB wired** | **`0.00 MB`** swap growth & **`0`** IOGPU errors on both Macs |
+| **Quality Parity** | Reference BF16 | 100% lossless BF16 | 100% lossless BF16 | **100% lossless BF16 (61/61 unit tests, 3/3 16K Needle, 15/15 API+multimodal, 4/4 greedy parity)** | Zero target weight or KV quantization |
 
 ---
 
@@ -74,12 +74,19 @@ Running a **1.644 TB unquantized BF16** model across **1.0 TB of pooled RAM** (w
    - **Move 37 Zero-Extra-GPU-Pass Multi-Branch Tree (`--spec-tree --tree-nodes 8 --tree-thresh 0.24`):** Uses spare slots inside the `B ≤ 8` verification batch to attach up to 2 high-probability side-branch alternatives without increasing MoE/NVMe miss fan-out, backed by custom tree-masked Metal 4.1 SWA+RoPE / Full+NoPE attention kernels and single-dispatch 2D multi-layer KV + tap compaction (`kv_compact_tree_path` / `tap_compact_tree_path`).
    - **High-Precision 6/8-Gram Prompt-Lookup Hybrid (`--prompt-lookup`):** Zero-overhead n-gram matcher (6-gram in prompt / 8-gram in history, up to 14 draft tokens) that fires ahead of DFlash2 on verbatim code/file edits (`+14–20%` on file edits, `20.08 tok/s` peak on code generation).
    - Target verification is 100% exact BF16 — guaranteeing bitwise-identical greedy outputs and exact SpecInfer multi-child Leviathan-Chen residual rejection sampling at `T > 0`.
-5. **Super-Chunk Cold-Expert Amortization (`G_CAP = 8192`) + Coalesced `BM=64, BK=32` NAX Zip12 GEMM:**
-   - Amortizes cold NVMe expert loads across up to 8,192 tokens per layer with LBA-sorted miss waves and double-buffered warm-GPU / cold-NVMe overlap, lifting 4K cold prefill by `+29.5%` (`141.5 → 183.2 tok/s`) and 16K cold prefill to **`213.0–233.6 tok/s`** (`2.37×` vs R2, `5.0×` vs Control 0) with **sub-0.55 s warm prefix resume**.
-   - Coalesced `BM=64, BK=32` `gemm_zip12_nax` speeds up dense prefill projections by `+25%` (`1K` prefill `91.9 → 104.2–109.2 tok/s`, TTFT `9.88 s → 8.32–8.71 s`).
-   - Stale priority-queue cancellation in `TierBank.prefetchLayer` + priority-ordered Top-1-first lookahead prevents mispredicted past-layer stripes from occupying NVMe threads.
-6. **Full Native Multimodal Support:**
-   - Native macOS `ImageIO` / `AVFoundation` / `AudioToolbox` / `CoreVideo` bridges (`native/media_macos.m`) + Metal 4.1 vision (50-layer ViT) & audio (4-stage ConvNet) encoders — accelerating 4K-token image understanding (`1.76×`) and 10K-token video understanding (`1.21×`) via Super-Chunk prefill.
+5. **Move 37 R4 Prefill Engine (`401.4 tok/s` 16K / `270.4 tok/s` 4K True BF16!):**
+   - **8-SG `BM=128` Parallel-Unpack Zip11 MoE Gate+Up & `BM=128, BK=64` 4-Lane Zip11 Down (`kernels_moe.metal`):** Splits Gate (threads `0..127`) and Up (`128..255`) decompression in parallel (`4×` weight reuse + `2×` unpack throughput), and doubles `BK` to `64` with 4-lane coalesced Zip11 unpack on Down.
+   - **Direct-KV `BQ=64, BK=64` 8-SG `FlashPrefill v4` (`kernels_attention.metal`):** Reads K/V directly from device memory via Metal 4.1 NAX cooperative tensors with zero threadgroup `smKV` staging copies (`B ≥ 256`).
+   - **12-KiB 8-SG `BM=128, BN=64, BK=32` Zip12 Dense GEMM (`kernels_bf16.metal`):** Doubles threadgroup occupancy vs 24-KiB `BK=64` tiles (`+18.6%` on `M=512` `qkvg_proj`, `+48.8%` vs R2), plus hoisted `base_sh` decoding (`931.6 GB/s` on M5 Ultra).
+   - **Single-Pass Super-Chunk Cold-Expert Amortization (`G_CAP = 18432`):** Covers all prompts up to 18K tokens (including 17.3K Needle and 10K-token Video) in **one single NVMe expert streaming pass per layer**, propelling 4K cold prefill to **`270.4 tok/s` (`+42.1%` vs R3)**, 16K cold prefill to **`386.4–401.4 tok/s` (`+71.8%` vs R3, `4.06×` R2, `8.60×` Ctrl 0!)**, and 10K-token Video E2E from `76.1 s → 52.3 s`.
+6. **Move 37 R4 Dual-Mac RDMA, DVFS Keepalive & Zero-Xcode Runtime Metal 4.1:**
+   - **`3 MiB/rail` (`12 MiB` 1-WQE/rail) Zero-Copy Prefill RDMA + 8-Thread F32 Ping-Pong + Dual-Size Zero-Barrier Ping-Pong Streamed RDMA (`native/rdma_transport.c`):** Eliminates `124 → 1` target and `10 → 1` draft RDMA barriers per decode/verify cycle using dual offsets (`0` and `6 MiB`) inside the existing 12 MiB MR (`0` extra MRs, `0` extra RAM).
+   - **`NSActivityLatencyCritical` + `QOS_CLASS_USER_INTERACTIVE` + Rank-1 `warm_gpu` Keepalive (`native/metal_bridge.mm`, `src/engine.zig`):** Prevents macOS SSH background-session AGX GPU DVFS downclocking on Rank 1 and pre-warms Layer-0 SLC at request arrival.
+   - **Zero-Xcode Runtime Metal 4.1 Compiler (`MUSE_RUNTIME_METAL=1` or missing `.metallib`):** Compiles all 7 `.metal` shader files on-device directly via `newLibraryWithSource:` (Metal 4.1), verified on CommandLineTools-only macOS nodes with zero Xcode install required.
+   - **Tile-0 Prompt-Lookup Cap (`cap_k = 6`, `B ≤ 7`) + Pointer-Out `DraftTree`:** Keeps prompt-lookup verification inside a single 8-row `gemv_zip12` tile (`1×` dense DRAM reads, `83.3%` lookup acceptance) and eliminates a Zig 0.17.1/LLVM21 `u3` range-mask wrap bug when `1 + 7 = 8`.
+7. **Full OpenAI + Anthropic `/v1/messages` + Native Multimodal Support:**
+   - Native macOS `ImageIO` / `AVFoundation` / `AudioToolbox` / `CoreVideo` bridges (`native/media_macos.m`) + Metal 4.1 vision (50-layer ViT) & audio (4-stage ConvNet) encoders.
+   - Complete zero-dependency HTTP/1.1 + SSE API coverage: `/v1/chat/completions` (NS+SSE+tools+multimodal), **`/v1/completions` (NS+SSE)**, `/v1/responses` (NS+SSE), and **Anthropic `/v1/messages` (NS+SSE+`thinking`+`tool_use`+vision+`x-api-key`)**.
 
 ---
 
@@ -167,7 +174,7 @@ PEER_ROOT='$HOME/muse-spark-bf16' \
   --threads 16 \
   --conveyor-slots 14 \
   --safety-gib 11 \
-  --tier1-gib 417 \
+  --tier1-gib 418 \
   --zero-copy-swap \
   --lfu-admission \
   --prio-io \
@@ -184,8 +191,8 @@ PEER_ROOT='$HOME/muse-spark-bf16' \
   --adaptive-cum-thresh 0.25 \
   --lookahead-topk 3 \
   --spec-tree \
-  --tree-nodes 8 \
-  --tree-thresh 0.24 \
+  --tree-max-nodes 8 \
+  --tree-cum-thresh 0.40 \
   --prompt-lookup \
   --expert-profile results/kld_expert_profile.bin \
   --zip11-cache cache/zip11_cold_rank0.bin
@@ -210,6 +217,7 @@ PEER_ROOT='$HOME/muse-spark-bf16' \
 | `RANK0_IP` | *(auto-detected)* | Override Rank 0 IPv4 for Rank 1 RDMA handshake |
 | `RDMA_DEV0` / `RDMA_DEV1` | `auto` | Explicit RDMA devices (e.g. `rdma_en2,rdma_en3`) or `auto` |
 | `SKIP_CONFLICT_CHECK` | `0` | Set to `1` when an external orchestrator manages GPU exclusivity |
+| `MUSE_RUNTIME_METAL` | `0` | Set to `1` to force Zero-Xcode runtime Metal 4.1 `.metal` compilation (also activates automatically if `.metallib` is absent) |
 
 ### 4. API Usage Examples
 
@@ -241,6 +249,27 @@ curl -s http://127.0.0.1:8196/v1/responses \
   }' | jq .
 ```
 
+**Anthropic `/v1/messages` (streaming + thinking + tool_use):**
+```bash
+curl -sN http://127.0.0.1:8196/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: optional" \
+  -d '{
+    "model": "Muse-Spark-Open-816B-A42B",
+    "max_tokens": 256,
+    "temperature": 0.0,
+    "stream": true,
+    "messages": [{"role": "user", "content": "What is 17 * 23? Answer with just the number."}]
+  }'
+```
+
+**OpenAI `/v1/completions` (legacy text completion):**
+```bash
+curl -s http://127.0.0.1:8196/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Muse-Spark-Open-816B-A42B","prompt":"The capital of France is","max_tokens":24,"temperature":0.0}' | jq .
+```
+
 **Stop cleanly:**
 ```bash
 PEER_HOST=mac-rank1 ./muse-spark-bf16-ctl stop
@@ -259,9 +288,10 @@ This project builds on and was informed by outstanding open research and communi
   - Chen et al. (2024), *Sequoia: Scalable, Robust, and Hardware-aware Speculative Decoding* ([arXiv:2402.12374](https://arxiv.org/abs/2402.12374)) — hardware-cost-aware speculative tree depth and branching under fixed verification budgets.
 - **Prompt Lookup Decoding:** Apoorv Saxena ([`apoorvumang/prompt-lookup-decoding`](https://github.com/apoorvumang/prompt-lookup-decoding)) — zero-parameter n-gram prompt/history speculative drafting for verbatim code and document edits.
 - **3-Tier NVMe MoE Streaming & Cache Policy Insights:** Community NVMe streaming & scan-resistant LFU admission studies including [`beamivalice/sushi`](https://github.com/beamivalice/sushi) (evaluated scan-resistant doorkeeper LFU and LBA-ordered `F_NOCACHE` pread waves; empirically validated that LBA-sorted Super-Chunk waves + baseline aged LFU admission beat both unguarded LRU and over-restrictive 2-hit doorkeepers on 816B-A42B).
+- **Direct-KV NAX FlashPrefill, Dual-Mac Zero-Barrier Ping-Pong TB5 RDMA & Rank-1 AGX DVFS Keepalive:** Adapted from our sibling Apple Silicon Metal 4.1 engines (`muse-spark-metal-fp8`, `glm53-8bit-metal`, `mimo-pro-metal`, and `ergo-metal`) and Apple's Metal 4.1 `mpp::tensor_ops` NAX programming model, plus community FlashAttention-2/3 direct-tile insights (Tri Dao, [arXiv:2307.08691](https://arxiv.org/abs/2307.08691)).
 - **Optimization Methodology & Tooling:**
   - [`inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill) — roofline modeling, noise-controlled A/B ledger discipline, and strict quality/memory gates.
-  - [`move-37`](https://github.com/DannyMac180/skills/tree/main/move-37) ([Attention Heads](https://www.attentionheads.ai/move-37)) — first-principles reframing behind lossless Zip11/Zip12 compression and Dominance-Guaranteed `B ≤ 8` tree verification.
+  - [`move-37`](https://github.com/DannyMac180/skills/tree/main/move-37) ([Attention Heads](https://www.attentionheads.ai/move-37)) — first-principles reframing behind lossless Zip11/Zip12 compression, Dominance-Guaranteed `B ≤ 8` tree verification, and single-pass `G_CAP = 18432` Super-Chunk + `BM=128` parallel-unpack prefill.
 
 ---
 

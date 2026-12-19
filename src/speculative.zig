@@ -839,9 +839,11 @@ pub const TreeVerifyResult = struct {
 ///     capturing verbatim file-edit / refactoring / RAG spans with near-zero false triggers on thinking prose!
 ///   - 8-gram match anywhere in `history` (last 8192 tokens): up to 14 continuation tokens (`B <= 15`)
 ///     for genuine verbatim repetitions without triggering on short phrases like "We should not".
-pub noinline fn proposePromptLookup(history: []const u32, prompt_len: usize, max_k: usize) ?DraftTree {
-    const cap_k = @min(max_k, MAX_TREE_NODES - 2); // <= 14 (B <= 15)
-    if (cap_k < 4 or history.len < 16) return null;
+pub noinline fn proposePromptLookupInto(history: []const u32, prompt_len: usize, max_k: usize, out: *DraftTree) bool {
+    // Move 37 R4: Cap at 6 drafts (B <= 7 <= 8) so gemv_zip12 stays in 1 single 8-row tile (grid.y = 1, 1x dense DRAM reads!)
+    // and avoids Zig 0.17.1/LLVM21 u3 wrap bug when 1 + 7 = 8 gets masked by `and x8, x8, #7`!
+    const cap_k: usize = @min(max_k, @as(usize, 6)); // <= 6 (B <= 7)
+    if (cap_k < 4 or history.len < 16) return false;
     const anchor_tok = history[history.len - 1];
     const search_lo: usize = if (history.len > 8192) history.len - 8192 else 0;
     const eff_prompt = @min(prompt_len, history.len);
@@ -863,23 +865,24 @@ pub noinline fn proposePromptLookup(history: []const u32, prompt_len: usize, max
                         const avail = @min(eff_prompt, tail_start) - match_end;
                         const cont_avail = @min(cap_k, avail);
                         if (cont_avail >= min_c) {
-                            var t = DraftTree{
-                                .count = 1 + cont_avail,
-                                .is_tree = false,
-                                .is_prompt_lookup = true,
-                            };
-                            t.tokens[0] = anchor_tok;
-                            t.parents[0] = 0xFF;
-                            t.depths[0] = 0;
-                            t.masks[0] = 1;
+                            const n_nodes = 1 + cont_avail;
+                            out.is_tree = false;
+                            out.is_prompt_lookup = true;
+                            out.tokens[0] = anchor_tok;
+                            out.parents[0] = 0xFF;
+                            out.depths[0] = 0;
+                            out.masks[0] = 1;
+                            out.child_dists[0].count = 0;
                             for (0..cont_avail) |k| {
                                 const idx = 1 + k;
-                                t.tokens[idx] = history[match_end + k];
-                                t.parents[idx] = @intCast(idx - 1);
-                                t.depths[idx] = @intCast(idx);
-                                t.masks[idx] = (@as(u32, 1) << @intCast(idx + 1)) - 1;
+                                out.tokens[idx] = history[match_end + k];
+                                out.parents[idx] = @intCast(idx - 1);
+                                out.depths[idx] = @intCast(idx);
+                                out.masks[idx] = (@as(u32, 1) << @intCast(idx + 1)) - 1;
+                                out.child_dists[idx].count = 0;
                             }
-                            return t;
+                            out.count = n_nodes;
+                            return true;
                         }
                     }
                     if (pos <= search_lo) break;
@@ -905,23 +908,24 @@ pub noinline fn proposePromptLookup(history: []const u32, prompt_len: usize, max
                         const avail = tail_start - match_end;
                         const cont_avail = @min(cap_k, avail);
                         if (cont_avail >= min_c) {
-                            var t = DraftTree{
-                                .count = 1 + cont_avail,
-                                .is_tree = false,
-                                .is_prompt_lookup = true,
-                            };
-                            t.tokens[0] = anchor_tok;
-                            t.parents[0] = 0xFF;
-                            t.depths[0] = 0;
-                            t.masks[0] = 1;
+                            const n_nodes = 1 + cont_avail;
+                            out.is_tree = false;
+                            out.is_prompt_lookup = true;
+                            out.tokens[0] = anchor_tok;
+                            out.parents[0] = 0xFF;
+                            out.depths[0] = 0;
+                            out.masks[0] = 1;
+                            out.child_dists[0].count = 0;
                             for (0..cont_avail) |k| {
                                 const idx = 1 + k;
-                                t.tokens[idx] = history[match_end + k];
-                                t.parents[idx] = @intCast(idx - 1);
-                                t.depths[idx] = @intCast(idx);
-                                t.masks[idx] = (@as(u32, 1) << @intCast(idx + 1)) - 1;
+                                out.tokens[idx] = history[match_end + k];
+                                out.parents[idx] = @intCast(idx - 1);
+                                out.depths[idx] = @intCast(idx);
+                                out.masks[idx] = (@as(u32, 1) << @intCast(idx + 1)) - 1;
+                                out.child_dists[idx].count = 0;
                             }
-                            return t;
+                            out.count = n_nodes;
+                            return true;
                         }
                     }
                     if (pos <= search_lo) break;
@@ -930,6 +934,12 @@ pub noinline fn proposePromptLookup(history: []const u32, prompt_len: usize, max
             }
         }
     }
+    return false;
+}
+
+pub noinline fn proposePromptLookup(history: []const u32, prompt_len: usize, max_k: usize) ?DraftTree {
+    var t: DraftTree = .{};
+    if (proposePromptLookupInto(history, prompt_len, max_k, &t)) return t;
     return null;
 }
 
@@ -1599,6 +1609,17 @@ pub const Speculator = struct {
             for (1..DFLASH2_BLOCK_SIZE) |i| tids[i] = DFLASH2_MASK_TOKEN_ID;
         }
 
+        const draft_nbytes: usize = @as(usize, B) * constants.HIDDEN_SIZE * @sizeOf(u16);
+        const use_stream_rdma = blk: {
+            if (rdma) |r| {
+                if (draft_nbytes <= r.streamMaxBytes()) {
+                    try r.streamBeginDual(draft_nbytes, draft_nbytes);
+                    break :blk true;
+                }
+            }
+            break :blk false;
+        };
+
         ks.rotateArgTable();
         try ctx.cmdBegin();
         try ctx.encBegin();
@@ -1659,7 +1680,12 @@ pub const Speculator = struct {
             try ctx.submitAndWaitFast();
             if (rdma) |r| {
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_stream_rdma) {
+                    try r.streamAllReduceSumBf16(0, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(0);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
             }
 
             ks.rotateArgTable();
@@ -1695,7 +1721,12 @@ pub const Speculator = struct {
             try ctx.submitAndWaitFast();
             if (rdma) |r| {
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_stream_rdma) {
+                    try r.streamAllReduceSumBf16(1, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(1);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
             }
 
             ks.rotateArgTable();
@@ -1898,7 +1929,7 @@ pub const Speculator = struct {
     /// Move 37 Zero-Extra-GPU-Pass CandidateSelector Best-First Speculative Tree Builder!
     /// Runs the EXACT same single 5-layer DFlash2 forward pass (~9.8 ms), then expands a
     /// Bayes-optimal multi-branch tree up to `max_nodes` (<= 16) in ~40-60 us on CPU.
-    pub fn proposeDFlash2Tree(
+    pub fn proposeDFlash2TreeInto(
         self: *Speculator,
         ctx: *metal.Context,
         ks: *kernels_mod.KernelSet,
@@ -1911,14 +1942,20 @@ pub const Speculator = struct {
         max_nodes_cap: usize,
         temperature: f32,
         rng: anytype,
-    ) !DraftTree {
+        out_tree: *DraftTree,
+    ) !void {
         const K: usize = @min(max_depth, MAX_DRAFT_TOKENS);
         const max_nodes: usize = @min(@min(self.tree_max_nodes, max_nodes_cap), MAX_TREE_NODES);
         if (K == 0 or max_nodes <= 1) {
-            var single = DraftTree{ .count = 1 };
-            single.tokens[0] = anchor_tok;
-            single.masks[0] = 1;
-            return single;
+            out_tree.count = 1;
+            out_tree.is_tree = false;
+            out_tree.is_prompt_lookup = false;
+            out_tree.tokens[0] = anchor_tok;
+            out_tree.parents[0] = 0xFF;
+            out_tree.depths[0] = 0;
+            out_tree.masks[0] = 1;
+            out_tree.child_dists[0].count = 0;
+            return;
         }
 
         // Run exact same single 5-layer DFlash2 GPU forward pass (populates topk_local + sel_hidden_out)
@@ -1939,6 +1976,17 @@ pub const Speculator = struct {
             tids[0] = anchor_tok;
             for (1..DFLASH2_BLOCK_SIZE) |i| tids[i] = DFLASH2_MASK_TOKEN_ID;
         }
+
+        const draft_nbytes: usize = @as(usize, B) * constants.HIDDEN_SIZE * @sizeOf(u16);
+        const use_stream_rdma = blk: {
+            if (rdma) |r| {
+                if (draft_nbytes <= r.streamMaxBytes()) {
+                    try r.streamBeginDual(draft_nbytes, draft_nbytes);
+                    break :blk true;
+                }
+            }
+            break :blk false;
+        };
 
         ks.rotateArgTable();
         try ctx.cmdBegin();
@@ -2000,7 +2048,12 @@ pub const Speculator = struct {
             try ctx.submitAndWaitFast();
             if (rdma) |r| {
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_stream_rdma) {
+                    try r.streamAllReduceSumBf16(0, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(0);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
             }
 
             ks.rotateArgTable();
@@ -2036,7 +2089,12 @@ pub const Speculator = struct {
             try ctx.submitAndWaitFast();
             if (rdma) |r| {
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_stream_rdma) {
+                    try r.streamAllReduceSumBf16(1, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(1);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
             }
 
             ks.rotateArgTable();
@@ -2072,7 +2130,7 @@ pub const Speculator = struct {
         if (rdma) |r| {
             try r.exchange(self.topk_local.asBytes().ptr, @ptrCast(&peer_topk), K * @sizeOf(kernels_mod.LocalTopKOutput));
         }
-        if (self.rank != 0) return .{};
+        if (self.rank != 0) return;
 
         // Pre-merge Top-16 base logits for all K future slots
         const local_topks = self.topk_local.asConstSlice(kernels_mod.LocalTopKOutput);
@@ -2107,11 +2165,15 @@ pub const Speculator = struct {
 
         // Best-First Bayes-Optimal CandidateSelector Tree Expansion (~40 us on CPU!)
         const eff_temp: f64 = if (temperature <= 0.0) 1.0 else @max(@as(f64, 1e-4), @as(f64, temperature));
-        var tree = DraftTree{ .count = 1, .is_tree = false, .is_prompt_lookup = false };
+        const tree = out_tree;
+        tree.count = 1;
+        tree.is_tree = false;
+        tree.is_prompt_lookup = false;
         tree.tokens[0] = anchor_tok;
         tree.parents[0] = 0xFF;
         tree.depths[0] = 0;
         tree.masks[0] = 1;
+        for (0..MAX_TREE_NODES) |ni| tree.child_dists[ni].count = 0;
         tree.child_dists[0] = self.evalSelectorDist(anchor_tok, 0, slot_merged[0][0..slot_merged_n[0]], eff_temp);
 
         var cum_weight: [MAX_TREE_NODES]f64 = @splat(0.0);
@@ -2264,7 +2326,6 @@ pub const Speculator = struct {
                 break;
             }
         }
-        return tree;
     }
 };
 

@@ -49,6 +49,9 @@ static constexpr size_t CONST_SLOT_SIZE = CONST_RING_SIZE / CMD_RING;
 struct MMContext {
     id<MTLDevice> device;
     id<MTLLibrary> library;
+    id<MTLLibrary> extra_libs[8];
+    int num_extra_libs;
+    id<NSObject> latency_activity;
     id<MTL4CommandQueue> queue;
     id<MTL4CommandAllocator> allocators[CMD_RING];
     id<MTL4CommandBuffer> cmdbufs[CMD_RING];
@@ -177,20 +180,104 @@ extern "C" {
 
 MMContext* mm_init(const char* metallib_path) {
     @autoreleasepool {
+        // Prevent macOS App Nap / SSH background-session AGX GPU DVFS downclocking on Rank 0 & Rank 1!
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        id<NSObject> latency_act = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
+                              reason:@"muse-spark-bf16 TP=2/EP=2 realtime Metal4 inference"];
+
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
             fprintf(stderr, "[metal] MTLCreateSystemDefaultDevice() failed\n");
+            [[NSProcessInfo processInfo] endActivity:latency_act];
             return nullptr;
         }
 
         NSError* err = nil;
         id<MTLLibrary> lib = nil;
-        if (metallib_path && metallib_path[0] != '\0') {
+        id<MTLLibrary> extra_libs[8] = { nil };
+        int num_extra_libs = 0;
+        const char* force_rt = getenv("MUSE_RUNTIME_METAL");
+        bool want_runtime = (force_rt && force_rt[0] == '1');
+        if (!want_runtime && metallib_path && metallib_path[0] != '\0') {
             NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path]];
             lib = [dev newLibraryWithURL:url error:&err];
             if (!lib) {
-                fprintf(stderr, "[metal] Failed to load metallib '%s': %s\n",
-                        metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
+                fprintf(stderr, "[metal] Could not load metallib '%s' (%s); falling back to Zero-Xcode runtime Metal 4.1 compiler...\n",
+                        metallib_path, err ? err.localizedDescription.UTF8String : "not found");
+                want_runtime = true;
+            }
+        }
+        if (want_runtime && !lib) {
+            // Zero-Xcode runtime Metal 4.1 compilation fallback (searches ./metal, ../metal, ../../metal relative to metallib/cwd)
+            NSFileManager* fm = [NSFileManager defaultManager];
+            NSMutableArray<NSString*>* searchDirs = [NSMutableArray array];
+            const char* env_dir = getenv("MUSE_METAL_DIR");
+            if (env_dir && env_dir[0] != '\0') {
+                [searchDirs addObject:[NSString stringWithUTF8String:env_dir]];
+            }
+            if (metallib_path && metallib_path[0] != '\0') {
+                NSString* base = [[NSString stringWithUTF8String:metallib_path] stringByDeletingLastPathComponent];
+                [searchDirs addObject:[base stringByAppendingPathComponent:@"metal"]];
+                [searchDirs addObject:[[base stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"metal"]];
+                [searchDirs addObject:[[[base stringByDeletingLastPathComponent] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"metal"]];
+            }
+            [searchDirs addObject:@"metal"];
+            NSString* metalDir = nil;
+            for (NSString* cand in searchDirs) {
+                if ([fm fileExistsAtPath:[cand stringByAppendingPathComponent:@"common.metal"]]) {
+                    metalDir = cand;
+                    break;
+                }
+            }
+            if (metalDir) {
+                NSString* commonSrc = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"common.metal"]
+                                                                encoding:NSUTF8StringEncoding error:&err];
+                static const char* kFiles[] = {
+                    "kernels_bf16.metal",
+                    "kernels_attention.metal",
+                    "kernels_moe.metal",
+                    "kernels_vision.metal",
+                    "kernels_audio.metal",
+                    "kernels_kimi.metal",
+                    "kernels_draft.metal",
+                };
+                MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+                opts.languageVersion = MTLLanguageVersion4_0;
+                if (@available(macOS 26.0, *)) {
+                    opts.languageVersion = (MTLLanguageVersion)0x40001; // Metal 4.1
+                }
+                opts.mathMode = MTLMathModeFast;
+                for (size_t fi = 0; fi < sizeof(kFiles) / sizeof(kFiles[0]); fi++) {
+                    NSString* fname = [NSString stringWithUTF8String:kFiles[fi]];
+                    NSString* fpath = [metalDir stringByAppendingPathComponent:fname];
+                    if (![fm fileExistsAtPath:fpath]) continue;
+                    NSString* src = [NSString stringWithContentsOfFile:fpath encoding:NSUTF8StringEncoding error:&err];
+                    if (!src) continue;
+                    NSString* clean = [src stringByReplacingOccurrencesOfString:@"#include \"common.metal\"" withString:@""];
+                    NSString* full = commonSrc ? [NSString stringWithFormat:@"%@\n%@\n", commonSrc, clean] : clean;
+                    NSError* cerr = nil;
+                    id<MTLLibrary> flib = [dev newLibraryWithSource:full options:opts error:&cerr];
+                    if (!flib) {
+                        fprintf(stderr, "[metal] Runtime Metal 4.1 compile failed for %s: %s\n",
+                                kFiles[fi], cerr ? cerr.localizedDescription.UTF8String : "unknown");
+                        [[NSProcessInfo processInfo] endActivity:latency_act];
+                        return nullptr;
+                    }
+                    if (!lib) {
+                        lib = flib;
+                    } else if (num_extra_libs < 8) {
+                        extra_libs[num_extra_libs++] = flib;
+                    }
+                }
+                if (lib) {
+                    fprintf(stderr, "[metal] Zero-Xcode runtime Metal 4.1 compiled %d shader libraries from '%s'\n",
+                            1 + num_extra_libs, metalDir.UTF8String);
+                }
+            }
+            if (!lib && metallib_path && metallib_path[0] != '\0') {
+                fprintf(stderr, "[metal] Failed to load or runtime-compile Metal 4.1 library '%s'\n", metallib_path);
+                [[NSProcessInfo processInfo] endActivity:latency_act];
                 return nullptr;
             }
         }
@@ -238,6 +325,9 @@ MMContext* mm_init(const char* metallib_path) {
         MMContext* ctx = new MMContext();
         ctx->device = dev;
         ctx->library = lib;
+        for (int i = 0; i < 8; i++) ctx->extra_libs[i] = extra_libs[i];
+        ctx->num_extra_libs = num_extra_libs;
+        ctx->latency_activity = latency_act;
         ctx->queue = queue;
         for (int i = 0; i < CMD_RING; i++) {
             ctx->allocators[i] = allocs[i];
@@ -332,6 +422,10 @@ void mm_residency_release(MMContext* ctx) {
             ctx->residency_dirty = false;
             ctx->residency = nil;
         }
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
+        }
     }
 }
 
@@ -363,6 +457,8 @@ void mm_destroy(MMContext* ctx) {
         }
         ctx->queue = nil;
         ctx->residency = nil;
+        for (int i = 0; i < 8; i++) ctx->extra_libs[i] = nil;
+        ctx->num_extra_libs = 0;
         ctx->listener = nil;
         ctx->event = nil;
         ctx->library = nil;
@@ -571,7 +667,11 @@ int mm_residency_commit(MMContext* ctx) {
 MMPipeline* mm_pipeline_create(MMContext* ctx, const char* fn_name) {
     if (!ctx || !ctx->library || !fn_name) return nullptr;
     @autoreleasepool {
-        id<MTLFunction> fn = [ctx->library newFunctionWithName:[NSString stringWithUTF8String:fn_name]];
+        NSString* name = [NSString stringWithUTF8String:fn_name];
+        id<MTLFunction> fn = [ctx->library newFunctionWithName:name];
+        for (int i = 0; !fn && i < ctx->num_extra_libs; i++) {
+            if (ctx->extra_libs[i]) fn = [ctx->extra_libs[i] newFunctionWithName:name];
+        }
         if (!fn) {
             fprintf(stderr, "[metal] Function '%s' not found in metallib\n", fn_name);
             return nullptr;
@@ -767,11 +867,38 @@ uint64_t mm_cmd_submit_async(MMContext* ctx) {
     }
 }
 
+static uint64_t spin_wait_ns(void) {
+    static int64_t cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("MUSE_SPIN_WAIT_MS");
+        int ms = env ? atoi(env) : 0;
+        if (ms < 0) ms = 0;
+        if (ms > 20) ms = 20;
+        cached = (int64_t)ms * 1000000LL;
+    }
+    return (uint64_t)cached;
+}
+
 int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
     if (!ctx || ticket == 0) return -1;
     if (ctx->event.signaledValue >= ticket) {
         ctx->main_busy.store(false, std::memory_order_release);
         return 0;
+    }
+    const uint64_t budget = spin_wait_ns();
+    if (budget > 0ULL) {
+        const uint64_t t0 = monotonic_ns();
+        while (ctx->event.signaledValue < ticket) {
+            if ((monotonic_ns() - t0) >= budget) break;
+            #if defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+            #endif
+        }
+        if (ctx->event.signaledValue >= ticket) {
+            ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
+            ctx->main_busy.store(false, std::memory_order_release);
+            return 0;
+        }
     }
     BOOL ok = [ctx->event waitUntilSignaledValue:ticket timeoutMS:60000];
     ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
@@ -791,6 +918,17 @@ void mm_set_qos_interactive(void) {
 
 int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
     if (!ctx) return -1;
+    if (!timing) {
+        [ctx->cmdbuf endCommandBuffer];
+        id<MTL4CommandBuffer> cbs[1] = { ctx->cmdbuf };
+        pthread_mutex_lock(&ctx->queue_mu);
+        uint64_t ticket = ++ctx->event_counter;
+        [ctx->queue commit:cbs count:1];
+        [ctx->queue signalEvent:ctx->event value:ticket];
+        ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
+        pthread_mutex_unlock(&ctx->queue_mu);
+        return mm_cmd_wait_ticket(ctx, ticket);
+    }
     @autoreleasepool {
         uint64_t t0 = monotonic_ns();
         [ctx->cmdbuf endCommandBuffer];
@@ -800,43 +938,33 @@ int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
         __block uint64_t gpu_end = 0;
         __block int commit_status = 0;
 
-        if (timing) {
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
-            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-                if (fb.error != nil) {
-                    fprintf(stderr, "[metal] Commit error: %s\n", fb.error.localizedDescription.UTF8String);
-                    commit_status = -1;
-                }
-                gpu_start = (uint64_t)(fb.GPUStartTime * 1e9);
-                gpu_end = (uint64_t)(fb.GPUEndTime * 1e9);
-                dispatch_semaphore_signal(sem);
-            }];
-            pthread_mutex_lock(&ctx->queue_mu);
-            [ctx->queue commit:cbs count:1 options:opts];
-            ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
-            pthread_mutex_unlock(&ctx->queue_mu);
-            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC)) != 0) {
-                ctx->main_busy.store(false, std::memory_order_release);
-                fprintf(stderr, "[metal] FATAL: Timed commit wait timeout (15s)\n");
-                return -1;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+            if (fb.error != nil) {
+                fprintf(stderr, "[metal] Commit error: %s\n", fb.error.localizedDescription.UTF8String);
+                commit_status = -1;
             }
-            ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
+            gpu_start = (uint64_t)(fb.GPUStartTime * 1e9);
+            gpu_end = (uint64_t)(fb.GPUEndTime * 1e9);
+            dispatch_semaphore_signal(sem);
+        }];
+        pthread_mutex_lock(&ctx->queue_mu);
+        [ctx->queue commit:cbs count:1 options:opts];
+        ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
+        pthread_mutex_unlock(&ctx->queue_mu);
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC)) != 0) {
             ctx->main_busy.store(false, std::memory_order_release);
-            timing->gpu_start_ns = gpu_start;
-            timing->gpu_end_ns = gpu_end;
-            timing->wall_ns = monotonic_ns() - t0;
-            timing->status = commit_status;
-            return commit_status;
-        } else {
-            pthread_mutex_lock(&ctx->queue_mu);
-            uint64_t ticket = ++ctx->event_counter;
-            [ctx->queue commit:cbs count:1];
-            [ctx->queue signalEvent:ctx->event value:ticket];
-            ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
-            pthread_mutex_unlock(&ctx->queue_mu);
-            return mm_cmd_wait_ticket(ctx, ticket);
+            fprintf(stderr, "[metal] FATAL: Timed commit wait timeout (15s)\n");
+            return -1;
         }
+        ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
+        ctx->main_busy.store(false, std::memory_order_release);
+        timing->gpu_start_ns = gpu_start;
+        timing->gpu_end_ns = gpu_end;
+        timing->wall_ns = monotonic_ns() - t0;
+        timing->status = commit_status;
+        return commit_status;
     }
 }
 

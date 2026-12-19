@@ -75,6 +75,11 @@ extern "c" fn rdma_reset_stats(ctx: *RdmaContext) void;
 extern "c" fn rdma_send_buf(ctx: *RdmaContext) ?*anyopaque;
 extern "c" fn rdma_recv_buf(ctx: *RdmaContext) ?*anyopaque;
 extern "c" fn rdma_slot_bytes(ctx: *const RdmaContext) usize;
+extern "c" fn rdma_stream_max_bytes(ctx: *const RdmaContext) usize;
+extern "c" fn rdma_stream_begin_dual(ctx: *RdmaContext, nbytes0: usize, nbytes1: usize) i32;
+extern "c" fn rdma_stream_repost_recv(ctx: *RdmaContext, slot: i32) i32;
+extern "c" fn rdma_stream_allreduce_sum_f32(ctx: *RdmaContext, slot: i32, in_ptr: [*]const f32, out_ptr: [*]f32, count: usize) i32;
+extern "c" fn rdma_stream_allreduce_sum_bf16(ctx: *RdmaContext, slot: i32, in_ptr: [*]const u16, out_ptr: [*]u16, count: usize) i32;
 extern "c" fn rdma_barrier(ctx: *RdmaContext) i32;
 extern "c" fn rdma_exchange(ctx: *RdmaContext, send_ptr: *const anyopaque, recv_ptr: *anyopaque, nbytes: usize) i32;
 extern "c" fn rdma_allreduce_sum_bf16(ctx: *RdmaContext, in_ptr: [*]const u16, out_ptr: [*]u16, count: usize) i32;
@@ -166,6 +171,26 @@ pub const Rdma = struct {
 
     pub fn slotBytes(self: *const Rdma) usize {
         return rdma_slot_bytes(self.ptr);
+    }
+
+    pub fn streamMaxBytes(self: *const Rdma) usize {
+        return rdma_stream_max_bytes(self.ptr);
+    }
+
+    pub fn streamBeginDual(self: *Rdma, nbytes0: usize, nbytes1: usize) RdmaError!void {
+        try mapRc(rdma_stream_begin_dual(self.ptr, nbytes0, nbytes1));
+    }
+
+    pub fn streamRepostRecv(self: *Rdma, slot: i32) RdmaError!void {
+        try mapRc(rdma_stream_repost_recv(self.ptr, slot));
+    }
+
+    pub fn streamAllReduceSumF32(self: *Rdma, slot: i32, in_ptr: [*]const f32, out_ptr: [*]f32, count: usize) RdmaError!void {
+        try mapRc(rdma_stream_allreduce_sum_f32(self.ptr, slot, in_ptr, out_ptr, count));
+    }
+
+    pub fn streamAllReduceSumBf16(self: *Rdma, slot: i32, in_ptr: [*]const u16, out_ptr: [*]u16, count: usize) RdmaError!void {
+        try mapRc(rdma_stream_allreduce_sum_bf16(self.ptr, slot, in_ptr, out_ptr, count));
     }
 
     pub fn barrier(self: *Rdma) RdmaError!void {

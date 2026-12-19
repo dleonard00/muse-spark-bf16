@@ -22,7 +22,8 @@
 #define MAX_RAILS RDMA_MAX_RAILS
 #define CQ_ENTRIES 128
 #define MAX_WR 32
-#define WIRE_CHUNK_BYTES (1024u * 1024u)
+// 3 MiB/rail x 4 rails = 12 MiB in 1 WQE/rail -> 64.35 GB/s wire saturation, <= 3.5 MiB/rail RECV cap!
+#define WIRE_CHUNK_BYTES (3u * 1024u * 1024u)
 #define DUAL_RAIL_THRESHOLD RDMA_DUAL_RAIL_THRESHOLD
 #define CTRL_MSG_BYTES 64u
 #define CTRL_RX_SLOTS 4u
@@ -122,6 +123,13 @@ struct RdmaContext {
     _Atomic int peer_dead;
     RdmaPeerDeadCb peer_dead_cb;
     void* peer_dead_arg;
+
+    // Dual-Size Zero-Barrier Ping-Pong Streamed RDMA state (Slot 0 = offset 0, Slot 1 = offset slot_bytes/2)
+    size_t stream_nbytes[2];
+    int stream_rails[2];
+    int stream_rail_base[2];
+    int stream_expected[2];
+    int stream_done[2];
 };
 
 static int load_ibv_api(IbvApi* api) {
@@ -1317,6 +1325,13 @@ void rdma_reset_stats(RdmaContext* ctx) {
 void* rdma_send_buf(RdmaContext* ctx) { return ctx ? ctx->send_buf : NULL; }
 void* rdma_recv_buf(RdmaContext* ctx) { return ctx ? ctx->recv_buf : NULL; }
 size_t rdma_slot_bytes(const RdmaContext* ctx) { return ctx ? ctx->slot_bytes : 0; }
+size_t rdma_stream_max_bytes(const RdmaContext* ctx) {
+    if (!ctx || ctx->num_rails <= 0) return 0;
+    size_t half = ctx->slot_bytes / 2u;
+    size_t rail_cap = (1536u * 1024u) * (size_t)ctx->num_rails; // 1.5 MiB/rail/slot -> 3.0 MiB/rail <= 3.5 MiB/rail cap
+    size_t cap = (half < RDMA_STREAM_MAX_BYTES) ? half : RDMA_STREAM_MAX_BYTES;
+    return (rail_cap < cap) ? rail_cap : cap;
+}
 
 int rdma_barrier(RdmaContext* ctx) {
     if (!ctx || !ctx->ctrl_qp) return RDMA_ERR_INVALID;
@@ -1503,10 +1518,9 @@ static int exchange_slot(RdmaContext* ctx, size_t nbytes) {
 }
 
 static inline size_t max_exchange_wave_bytes(const RdmaContext* ctx) {
-    // Apple TB5 librdma UC QP hardware RQ depth supports <= 3 x 1 MiB WRs in flight per rail.
-    // Cap each wave to <= 2 x WIRE_CHUNK_BYTES per active rail (<= 2-3 WRs/rail for 1..4 rails).
+    // 1 WQE x 3 MiB per active rail (<= 3.5 MiB/rail posted-RECV cap; 12 MiB on 4 rails = 64+ GB/s wire saturation).
     const size_t r = (ctx && ctx->num_rails > 0) ? (size_t)ctx->num_rails : 1u;
-    const size_t cap = r * 2u * WIRE_CHUNK_BYTES;
+    const size_t cap = r * WIRE_CHUNK_BYTES;
     return (ctx && cap < ctx->slot_bytes) ? cap : (ctx ? ctx->slot_bytes : cap);
 }
 
@@ -1615,7 +1629,7 @@ static void neon_add_bf16_worker(void* raw, size_t idx) {
 static inline void neon_add_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, size_t n) {
     if (n >= 2097152u) {
         NeonBf16Ctx c = { a, b, out, n, 8u };
-        dispatch_apply_f(8u, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &c, neon_add_bf16_worker);
+        dispatch_apply_f(8u, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &c, neon_add_bf16_worker);
     } else {
         neon_add_bf16_range(a, b, out, n);
     }
@@ -1657,7 +1671,7 @@ static void neon_add_f32_worker(void* raw, size_t idx) {
 static inline void neon_add_f32(const float* a, const float* b, float* out, size_t n) {
     if (n >= 262144u) {
         NeonF32Ctx c = { a, b, out, n, 8u };
-        dispatch_apply_f(8u, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &c, neon_add_f32_worker);
+        dispatch_apply_f(8u, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &c, neon_add_f32_worker);
     } else {
         neon_add_f32_range(a, b, out, n);
     }
@@ -1784,7 +1798,7 @@ int rdma_allreduce_sum_bf16(RdmaContext* ctx, const uint16_t* in_ptr, uint16_t* 
         const size_t num_chunks = (count + pipe_elems - 1u) / pipe_elems;
         uint8_t* sb0 = (uint8_t*)ctx->send_buf;
         uint8_t* rb0 = (uint8_t*)ctx->recv_buf;
-        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
         const size_t c0_elems = (count < pipe_elems) ? count : pipe_elems;
         {
@@ -1867,10 +1881,108 @@ int rdma_allreduce_sum_bf16(RdmaContext* ctx, const uint16_t* in_ptr, uint16_t* 
     return RDMA_OK;
 }
 
+typedef struct {
+    const float* add_a;
+    const float* add_b;
+    float* add_out;
+    size_t add_n;
+    const float* copy_src;
+    float* copy_dst;
+    size_t copy_n;
+    size_t chunks;
+} PipeCpuF32Ctx;
+
+static void pipe_cpu_f32_worker(void* raw, size_t idx) {
+    const PipeCpuF32Ctx* c = (const PipeCpuF32Ctx*)raw;
+    if (c->add_n > 0) {
+        size_t s0 = (c->add_n * idx) / c->chunks;
+        size_t e0 = (c->add_n * (idx + 1u)) / c->chunks;
+        if (e0 > s0) neon_add_f32_range(c->add_a + s0, c->add_b + s0, c->add_out + s0, e0 - s0);
+    }
+    if (c->copy_n > 0) {
+        size_t s1 = (c->copy_n * idx) / c->chunks;
+        size_t e1 = (c->copy_n * (idx + 1u)) / c->chunks;
+        if (e1 > s1) memcpy(c->copy_dst + s1, c->copy_src + s1, (e1 - s1) * sizeof(float));
+    }
+}
+
 int rdma_allreduce_sum_f32(RdmaContext* ctx, const float* in_ptr, float* out_ptr, size_t count) {
     if (!ctx) return RDMA_ERR_INVALID;
     if (count == 0) return RDMA_OK;
     uint64_t t_start = monotonic_ns();
+
+    const size_t wave_cap = max_exchange_wave_bytes(ctx);
+    const size_t half_slot = ctx->slot_bytes / 2u; // 6 MiB ping-pong slot (1 WQE x 1.5 MiB/rail on 4 rails!)
+    const size_t pipe_bytes = (wave_cap < half_slot) ? wave_cap : half_slot;
+    const size_t pipe_elems = pipe_bytes / sizeof(float);
+    if (count > pipe_elems && (const void*)in_ptr != ctx->send_buf && (const void*)out_ptr != ctx->send_buf) {
+        const size_t num_chunks = (count + pipe_elems - 1u) / pipe_elems;
+        uint8_t* sb0 = (uint8_t*)ctx->send_buf;
+        uint8_t* rb0 = (uint8_t*)ctx->recv_buf;
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+
+        const size_t c0_elems = (count < pipe_elems) ? count : pipe_elems;
+        {
+            PipeCpuF32Ctx pc = { NULL, NULL, NULL, 0, in_ptr, (float*)sb0, c0_elems, 8u };
+            dispatch_apply_f(8u, q, &pc, pipe_cpu_f32_worker);
+        }
+
+        size_t prev_off = 0;
+        size_t prev_elems = 0;
+        for (size_t c = 0; c < num_chunks; c++) {
+            const size_t cur_off = c * pipe_elems;
+            size_t cur_elems = count - cur_off;
+            if (cur_elems > pipe_elems) cur_elems = pipe_elems;
+            const size_t cur_bytes = cur_elems * sizeof(float);
+            const size_t s = c & 1u;
+            const size_t o = 1u - s;
+            const size_t s_off = s * pipe_bytes;
+            const size_t o_off = o * pipe_bytes;
+
+            int use_rails = 1;
+            int single_idx = 0;
+            int expected = 0;
+            int rc = post_slot_async_exchange(ctx, s_off, cur_bytes, &use_rails, &single_idx, &expected);
+            if (rc != RDMA_OK) return rc;
+
+            PipeCpuF32Ctx pc = { NULL, NULL, NULL, 0, NULL, NULL, 0, 8u };
+            if (c > 0) {
+                pc.add_a = (const float*)(sb0 + o_off);
+                pc.add_b = (const float*)(rb0 + o_off);
+                pc.add_out = out_ptr + prev_off;
+                pc.add_n = prev_elems;
+            }
+            if (c + 1u < num_chunks) {
+                const size_t next_off = (c + 1u) * pipe_elems;
+                size_t next_elems = count - next_off;
+                if (next_elems > pipe_elems) next_elems = pipe_elems;
+                pc.copy_src = in_ptr + next_off;
+                pc.copy_dst = (float*)(sb0 + o_off);
+                pc.copy_n = next_elems;
+            }
+            if (pc.add_n > 0 || pc.copy_n > 0) {
+                dispatch_apply_f(8u, q, &pc, pipe_cpu_f32_worker);
+            }
+
+            rc = (use_rails > 1) ? poll_data_rails(ctx, use_rails, expected) : poll_specific_rail(ctx, single_idx, expected);
+            if (rc != RDMA_OK) return rc;
+            prev_off = cur_off;
+            prev_elems = cur_elems;
+        }
+
+        const size_t last_off = ((num_chunks - 1u) & 1u) * pipe_bytes;
+        {
+            PipeCpuF32Ctx pc = {
+                (const float*)(sb0 + last_off), (const float*)(rb0 + last_off),
+                out_ptr + prev_off, prev_elems, NULL, NULL, 0, 8u
+            };
+            dispatch_apply_f(8u, q, &pc, pipe_cpu_f32_worker);
+        }
+        atomic_fetch_add_explicit(&ctx->rdma_allreduce_ops, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&ctx->rdma_allreduce_ns_total, monotonic_ns() - t_start, memory_order_relaxed);
+        return RDMA_OK;
+    }
+
     size_t max_elems = max_exchange_wave_bytes(ctx) / sizeof(float);
     size_t off = 0;
     while (off < count) {
@@ -1885,6 +1997,169 @@ int rdma_allreduce_sum_f32(RdmaContext* ctx, const float* in_ptr, float* out_ptr
         neon_add_f32((const float*)ctx->send_buf, (const float*)ctx->recv_buf, out_ptr + off, chunk);
         off += chunk;
     }
+    atomic_fetch_add_explicit(&ctx->rdma_allreduce_ops, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ctx->rdma_allreduce_ns_total, monotonic_ns() - t_start, memory_order_relaxed);
+    return RDMA_OK;
+}
+
+// ============================================================================
+// Dual-Size Zero-Barrier Ping-Pong Streamed RDMA (124 AllReduces -> 1 barrier!)
+// Uses Slot 0 = offset 0, Slot 1 = offset slot_bytes/2 (6 MiB) of existing MR.
+// ============================================================================
+static inline size_t stream_slot_off(const RdmaContext* ctx, int slot) {
+    return (slot & 1) ? (ctx->slot_bytes / 2u) : 0u;
+}
+
+static int stream_post_recv_slot(RdmaContext* ctx, int slot, size_t nbytes, int use_rails, int rail_base, int* out_n_recvs) {
+    slot &= 1;
+    uint8_t* rb = (uint8_t*)ctx->recv_buf + stream_slot_off(ctx, slot);
+    uint64_t stag = ((uint64_t)slot) << 56;
+    size_t pos = 0;
+    int n_recvs = 0;
+    for (int i = 0; i < use_rails; i++) {
+        size_t len = (i + 1 == use_rails)
+            ? (nbytes - pos)
+            : (((nbytes - pos) / (size_t)(use_rails - i)) & ~((size_t)63u));
+        if (len == 0 && i + 1 < use_rails) len = (nbytes - pos) / (size_t)(use_rails - i);
+        if (len == 0) continue;
+        Rail* r = &ctx->rails[(rail_base + i) % ctx->num_rails];
+        if (qp_post_recv(r->qp, rb + pos, (uint32_t)len, r->mr_recv->lkey, stag | (100ULL + (uint64_t)i)) != 0)
+            return RDMA_ERR_IO;
+        pos += len;
+        n_recvs++;
+    }
+    if (out_n_recvs) *out_n_recvs = n_recvs;
+    return RDMA_OK;
+}
+
+static int stream_post_send_slot(RdmaContext* ctx, int slot, size_t nbytes, int use_rails, int rail_base) {
+    slot &= 1;
+    uint8_t* sb = (uint8_t*)ctx->send_buf + stream_slot_off(ctx, slot);
+    uint64_t stag = ((uint64_t)slot) << 56;
+    size_t pos = 0;
+    for (int i = 0; i < use_rails; i++) {
+        size_t len = (i + 1 == use_rails)
+            ? (nbytes - pos)
+            : (((nbytes - pos) / (size_t)(use_rails - i)) & ~((size_t)63u));
+        if (len == 0 && i + 1 < use_rails) len = (nbytes - pos) / (size_t)(use_rails - i);
+        if (len == 0) continue;
+        int ridx = (rail_base + i) % ctx->num_rails;
+        Rail* r = &ctx->rails[ridx];
+        if (qp_post_send(r->qp, sb + pos, (uint32_t)len, r->mr_send->lkey, stag | (200ULL + (uint64_t)i)) != 0)
+            return RDMA_ERR_IO;
+        record_rail_xfer(ctx, ridx, len);
+        pos += len;
+    }
+    return RDMA_OK;
+}
+
+static int stream_poll_slot(RdmaContext* ctx, int slot, uint64_t t_start) {
+    slot &= 1;
+    const int R = ctx->num_rails;
+    struct ibv_wc wcs[16];
+    uint32_t spins = 0;
+    while (ctx->stream_done[slot] < ctx->stream_expected[slot]) {
+        for (int i = 0; i < R; i++) {
+            int n = ibv_poll_cq(ctx->rails[i].cq, 16, wcs);
+            if (n < 0) {
+                fprintf(stderr, "[rdma] stream ibv_poll_cq error on %s: %d\n", ctx->rails[i].name, n);
+                return RDMA_ERR_WC;
+            }
+            for (int k = 0; k < n; k++) {
+                if (wcs[k].status != IBV_WC_SUCCESS) {
+                    fprintf(stderr, "[rdma] stream WC error on %s: status=%d wr_id=0x%llx opcode=%d\n",
+                            ctx->rails[i].name, wcs[k].status,
+                            (unsigned long long)wcs[k].wr_id, wcs[k].opcode);
+                    return RDMA_ERR_WC;
+                }
+                int ws = (int)((wcs[k].wr_id >> 56) & 1ULL);
+                ctx->stream_done[ws]++;
+            }
+        }
+        if ((++spins & 4095u) == 0u) {
+            int dl = check_poll_deadline(ctx, t_start, "stream_poll_slot");
+            if (dl != RDMA_OK) return dl;
+        }
+    }
+    ctx->stream_done[slot] -= ctx->stream_expected[slot];
+    return RDMA_OK;
+}
+
+int rdma_stream_begin_dual(RdmaContext* ctx, size_t nbytes0, size_t nbytes1) {
+    if (!ctx || nbytes0 == 0 || nbytes1 == 0) return RDMA_ERR_INVALID;
+    size_t cap = rdma_stream_max_bytes(ctx);
+    if (nbytes0 > cap || nbytes1 > cap) return RDMA_ERR_INVALID;
+    const int R = ctx->num_rails;
+    int r0 = (R > 1 && nbytes0 >= DUAL_RAIL_THRESHOLD) ? R : 1;
+    int r1 = (R > 1 && nbytes1 >= DUAL_RAIL_THRESHOLD) ? R : 1;
+    int b0 = 0;
+    int b1 = (r1 == 1 && R > 1) ? 1 : 0;
+    int nr0 = 0, nr1 = 0;
+    int rc = stream_post_recv_slot(ctx, 0, nbytes0, r0, b0, &nr0);
+    if (rc != RDMA_OK) return rc;
+    rc = stream_post_recv_slot(ctx, 1, nbytes1, r1, b1, &nr1);
+    if (rc != RDMA_OK) return rc;
+    rc = rdma_barrier(ctx);
+    if (rc != RDMA_OK) return rc;
+    ctx->stream_nbytes[0] = nbytes0;
+    ctx->stream_nbytes[1] = nbytes1;
+    ctx->stream_rails[0] = r0;
+    ctx->stream_rails[1] = r1;
+    ctx->stream_rail_base[0] = b0;
+    ctx->stream_rail_base[1] = b1;
+    ctx->stream_expected[0] = nr0 * 2;
+    ctx->stream_expected[1] = nr1 * 2;
+    ctx->stream_done[0] = 0;
+    ctx->stream_done[1] = 0;
+    return RDMA_OK;
+}
+
+int rdma_stream_repost_recv(RdmaContext* ctx, int slot) {
+    if (!ctx) return RDMA_ERR_INVALID;
+    slot &= 1;
+    if (ctx->stream_nbytes[slot] == 0) return RDMA_ERR_INVALID;
+    return stream_post_recv_slot(ctx, slot, ctx->stream_nbytes[slot], ctx->stream_rails[slot], ctx->stream_rail_base[slot], NULL);
+}
+
+int rdma_stream_allreduce_sum_f32(RdmaContext* ctx, int slot, const float* in_ptr, float* out_ptr, size_t count) {
+    if (!ctx || count == 0) return RDMA_ERR_INVALID;
+    slot &= 1;
+    size_t nbytes = count * sizeof(float);
+    if (nbytes != ctx->stream_nbytes[slot]) return RDMA_ERR_INVALID;
+    uint64_t t_start = monotonic_ns();
+    size_t off = stream_slot_off(ctx, slot);
+    uint8_t* sb = (uint8_t*)ctx->send_buf + off;
+    uint8_t* rb = (uint8_t*)ctx->recv_buf + off;
+    if ((const void*)in_ptr != (const void*)sb) {
+        memcpy(sb, in_ptr, nbytes);
+    }
+    int rc = stream_post_send_slot(ctx, slot, nbytes, ctx->stream_rails[slot], ctx->stream_rail_base[slot]);
+    if (rc != RDMA_OK) return rc;
+    rc = stream_poll_slot(ctx, slot, t_start);
+    if (rc != RDMA_OK) return rc;
+    neon_add_f32((const float*)sb, (const float*)rb, out_ptr, count);
+    atomic_fetch_add_explicit(&ctx->rdma_allreduce_ops, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ctx->rdma_allreduce_ns_total, monotonic_ns() - t_start, memory_order_relaxed);
+    return RDMA_OK;
+}
+
+int rdma_stream_allreduce_sum_bf16(RdmaContext* ctx, int slot, const uint16_t* in_ptr, uint16_t* out_ptr, size_t count) {
+    if (!ctx || count == 0) return RDMA_ERR_INVALID;
+    slot &= 1;
+    size_t nbytes = count * sizeof(uint16_t);
+    if (nbytes != ctx->stream_nbytes[slot]) return RDMA_ERR_INVALID;
+    uint64_t t_start = monotonic_ns();
+    size_t off = stream_slot_off(ctx, slot);
+    uint8_t* sb = (uint8_t*)ctx->send_buf + off;
+    uint8_t* rb = (uint8_t*)ctx->recv_buf + off;
+    if ((const void*)in_ptr != (const void*)sb) {
+        memcpy(sb, in_ptr, nbytes);
+    }
+    int rc = stream_post_send_slot(ctx, slot, nbytes, ctx->stream_rails[slot], ctx->stream_rail_base[slot]);
+    if (rc != RDMA_OK) return rc;
+    rc = stream_poll_slot(ctx, slot, t_start);
+    if (rc != RDMA_OK) return rc;
+    neon_add_bf16((const uint16_t*)sb, (const uint16_t*)rb, out_ptr, count);
     atomic_fetch_add_explicit(&ctx->rdma_allreduce_ops, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&ctx->rdma_allreduce_ns_total, monotonic_ns() - t_start, memory_order_relaxed);
     return RDMA_OK;

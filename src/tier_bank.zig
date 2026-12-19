@@ -942,7 +942,11 @@ pub const TierBank = struct {
     /// from earlier layers still lingering in `pq_queue` (e.g., when a layer had 0 misses and
     /// skipped `stageWaveAsync`) so NVMe bandwidth and Conveyor slots focus strictly on `layer`.
     pub fn prefetchLayer(self: *TierBank, layer: u16, predicted_experts: []const u16) void {
-        if (self.conveyor_slots.len == 0) return;
+        self.prefetchLayerCapped(layer, predicted_experts, self.conveyor_slots.len);
+    }
+
+    pub fn prefetchLayerCapped(self: *TierBank, layer: u16, predicted_experts: []const u16, max_new_cold: usize) void {
+        if (self.conveyor_slots.len == 0 or max_new_cold == 0) return;
         self.mu.lock();
         defer self.mu.unlock();
         if (self.threads.items.len == 0) return;
@@ -972,7 +976,9 @@ pub const TierBank = struct {
             }
         }
         var enqueued_any = false;
+        var enqueued_cold: usize = 0;
         for (predicted_experts) |eid| {
+            if (enqueued_cold >= max_new_cold) break;
             const key = ExpertKey{ .layer = layer, .expert = eid };
             if (self.expert_to_slot[self.flatIndexKey(key)] >= 0) continue;
             if (self.findConveyorSlotLocked(key) != null) continue;
@@ -1011,6 +1017,7 @@ pub const TierBank = struct {
                 }
             }
             enqueued_any = true;
+            enqueued_cold += 1;
         }
         if (enqueued_any) self.cond.broadcast();
     }
